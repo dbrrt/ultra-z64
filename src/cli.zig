@@ -1,0 +1,264 @@
+const std = @import("std");
+const ultra64 = @import("ultra64");
+const window = @import("window.zig");
+
+pub fn main(init: std.process.Init) void {
+    const args = init.minimal.args.toSlice(init.arena.allocator()) catch {
+        fail(init.io, "error");
+    };
+    var out_buf: [1024]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var stdout_file = std.Io.File.stdout().writerStreaming(init.io, &out_buf);
+    var stderr_file = std.Io.File.stderr().writerStreaming(init.io, &err_buf);
+    const code = run(init.io, init.gpa, args, &stdout_file.interface, &stderr_file.interface);
+    stdout_file.interface.flush() catch {};
+    stderr_file.interface.flush() catch {};
+    std.process.exit(code);
+}
+
+fn fail(io: std.Io, message: []const u8) noreturn {
+    var line_buf: [128]u8 = undefined;
+    const line = std.fmt.bufPrint(&line_buf, "ultra64: {s}\n", .{message}) catch "ultra64: error\n";
+    std.Io.File.stderr().writeStreamingAll(io, line) catch {};
+    std.process.exit(1);
+}
+
+fn run(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) u8 {
+    if (args.len < 2) return errorLine(stderr, "missing command");
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "--version")) {
+        stdout.writeAll("ultra64 0.0.0\n") catch return 1;
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "--help")) {
+        stdout.writeAll("ultra64 header FILE\nultra64 demo --frames 1 --window\nultra64 run FILE --frames N --out FRAME.ppm\nultra64 run FILE --frames N --window\n") catch return 1;
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "demo")) return demoCommand(io, gpa, args, stderr);
+    if (std.mem.eql(u8, cmd, "run")) return runCommand(io, gpa, args, stderr);
+    if (!std.mem.eql(u8, cmd, "header")) return errorLine(stderr, "unknown command");
+    if (args.len < 3) return errorLine(stderr, "missing path");
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(ultra64.default_limit + 1)) catch |err| {
+        const message = if (err == error.StreamTooLong) "image exceeds limit" else "cannot read file";
+        return errorLine(stderr, message);
+    };
+    defer gpa.free(bytes);
+
+    var image = ultra64.restore(gpa, bytes, ultra64.default_limit) catch {
+        return errorLine(stderr, "rejected image");
+    };
+    defer image.deinit(gpa);
+    const text = ultra64.formatReport(gpa, image) catch return errorLine(stderr, "error");
+    defer gpa.free(text);
+    stdout.writeAll(text) catch return 1;
+    return 0;
+}
+
+fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) u8 {
+    if (args.len < 3) return errorLine(stderr, "missing path");
+    var frames: ?u32 = null;
+    var instructions: ?u32 = 2_000_000;
+    var out_path: ?[]const u8 = null;
+    var show_window = false;
+    var identity: u32 = 0;
+    var memory: u32 = ultra64.machine.rdram_4mib;
+    var video: ultra64.boot.Video = .ntsc;
+    var index: usize = 3;
+    while (index < args.len) : (index += 1) {
+        const flag = args[index];
+        if (std.mem.eql(u8, flag, "--window")) {
+            show_window = true;
+            continue;
+        }
+        if (index + 1 >= args.len) return errorLine(stderr, "missing value");
+        index += 1;
+        const value = args[index];
+        if (std.mem.eql(u8, flag, "--frames")) {
+            frames = std.fmt.parseInt(u32, value, 10) catch return errorLine(stderr, "bad frame count");
+        } else if (std.mem.eql(u8, flag, "--instructions")) {
+            instructions = std.fmt.parseInt(u32, value, 10) catch return errorLine(stderr, "bad instruction budget");
+        } else if (std.mem.eql(u8, flag, "--out")) {
+            out_path = value;
+        } else if (std.mem.eql(u8, flag, "--cic")) {
+            identity = if (std.mem.eql(u8, value, "homebrew")) 0 else std.fmt.parseInt(u32, value, 10) catch return errorLine(stderr, "bad cic");
+        } else if (std.mem.eql(u8, flag, "--memory")) {
+            const mib = std.fmt.parseInt(u32, value, 10) catch return errorLine(stderr, "bad memory size");
+            memory = mib * 0x100000;
+        } else if (std.mem.eql(u8, flag, "--video")) {
+            video = if (std.mem.eql(u8, value, "pal"))
+                .pal
+            else if (std.mem.eql(u8, value, "mpal"))
+                .mpal
+            else if (std.mem.eql(u8, value, "ntsc"))
+                .ntsc
+            else
+                return errorLine(stderr, "bad video standard");
+        } else return errorLine(stderr, "unknown option");
+    }
+    if (frames == null and instructions == null) return errorLine(stderr, "missing budget");
+    if (out_path == null and !show_window) return errorLine(stderr, "missing --out or --window");
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(ultra64.default_limit + 1)) catch |err| {
+        const message = if (err == error.StreamTooLong) "image exceeds limit" else "cannot read file";
+        return errorLine(stderr, message);
+    };
+    defer gpa.free(bytes);
+    var image = ultra64.restore(gpa, bytes, ultra64.default_limit) catch return errorLine(stderr, "rejected image");
+    defer image.deinit(gpa);
+    var frame = ultra64.run.launch(gpa, image.bytes, identity, video, memory, frames, instructions) catch {
+        return errorLine(stderr, "run failed");
+    };
+    defer frame.deinit(gpa);
+    return emitFrame(io, gpa, frame, out_path, show_window, stderr);
+}
+
+fn demoCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) u8 {
+    var frames: ?u32 = 1;
+    var instructions: ?u32 = 10_000;
+    var out_path: ?[]const u8 = null;
+    var show_window = false;
+    var index: usize = 2;
+    while (index < args.len) : (index += 1) {
+        const flag = args[index];
+        if (std.mem.eql(u8, flag, "--window")) {
+            show_window = true;
+            continue;
+        }
+        if (index + 1 >= args.len) return errorLine(stderr, "missing value");
+        index += 1;
+        const value = args[index];
+        if (std.mem.eql(u8, flag, "--frames")) {
+            frames = std.fmt.parseInt(u32, value, 10) catch return errorLine(stderr, "bad frame count");
+        } else if (std.mem.eql(u8, flag, "--instructions")) {
+            instructions = std.fmt.parseInt(u32, value, 10) catch return errorLine(stderr, "bad instruction budget");
+        } else if (std.mem.eql(u8, flag, "--out")) {
+            out_path = value;
+        } else return errorLine(stderr, "unknown option");
+    }
+    if (out_path == null and !show_window) show_window = true;
+    const image = ultra64.run.rectangleImage(gpa) catch return errorLine(stderr, "error");
+    defer gpa.free(image);
+    var frame = ultra64.run.launch(gpa, image, 0, .ntsc, ultra64.machine.rdram_4mib, frames, instructions) catch {
+        return errorLine(stderr, "run failed");
+    };
+    defer frame.deinit(gpa);
+    return emitFrame(io, gpa, frame, out_path, show_window, stderr);
+}
+
+fn emitFrame(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    frame: ultra64.run.Outcome,
+    out_path: ?[]const u8,
+    show_window: bool,
+    stderr: *std.Io.Writer,
+) u8 {
+    if (out_path) |out| {
+        const ppm = ppmBytes(gpa, frame.width, frame.height, frame.pixels) catch return errorLine(stderr, "error");
+        defer gpa.free(ppm);
+        var file = std.Io.Dir.cwd().createFile(io, out, .{}) catch return errorLine(stderr, "cannot write file");
+        defer file.close(io);
+        file.writeStreamingAll(io, ppm) catch return errorLine(stderr, "cannot write file");
+    }
+    if (show_window) {
+        if (frame.width == 0 or frame.height == 0) return errorLine(stderr, "empty frame");
+        const view = gpa.alloc(window.Pixel, frame.pixels.len) catch return errorLine(stderr, "error");
+        defer gpa.free(view);
+        for (frame.pixels, view) |src, *dst| dst.* = .{ .r = src.r, .g = src.g, .b = src.b, .a = src.a };
+        window.open(view, frame.width, frame.height) catch return errorLine(stderr, "cannot open a window");
+    }
+    return 0;
+}
+
+fn ppmBytes(allocator: std.mem.Allocator, width: u32, height: u32, pixels: []const ultra64.run.Rgba) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    try list.print(allocator, "P6\n{d} {d}\n255\n", .{ width, height });
+    for (pixels) |pixel| {
+        try list.append(allocator, pixel.r);
+        try list.append(allocator, pixel.g);
+        try list.append(allocator, pixel.b);
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn errorLine(stderr: *std.Io.Writer, message: []const u8) u8 {
+    stderr.print("ultra64: {s}\n", .{message}) catch return 1;
+    return 1;
+}
+
+fn exePath() []const u8 {
+    return @import("build_options").ultra64_exe;
+}
+
+test "header command prints the big-endian fixture" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var bytes = [_]u8{0} ** 64;
+    std.mem.writeInt(u32, bytes[0..4], 0x80371240, .big);
+    std.mem.writeInt(u32, bytes[4..8], 0x0000000F, .big);
+    std.mem.writeInt(u32, bytes[8..12], 0x80000400, .big);
+    @memcpy(bytes[0x20..0x28], "HOMEBREW");
+    @memset(bytes[0x28..0x34], ' ');
+    @memcpy(bytes[0x3B..0x3F], "NEDE");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "cart.z64", .data = &bytes });
+    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const path = try std.fmt.allocPrint(allocator, "{s}/cart.z64", .{path_buf[0..path_len]});
+    defer allocator.free(path);
+
+    const result = try std.process.run(allocator, io, .{
+        .argv = &.{ exePath(), "header", path },
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expect(result.term == .exited and result.term.exited == 0);
+    var expected_buf: [256]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buf,
+        \\bus: 0x80371240
+        \\clock: 0x0000000F
+        \\entry: 0x80000400
+        \\sdk: 0x00000000
+        \\check: 0x0000000000000000
+        \\title: {s}
+        \\code: NEDE
+        \\version: 0x00
+        \\order: big
+        \\bytes: 64
+        \\
+    , .{"HOMEBREW" ++ (" " ** 12)});
+    try std.testing.expectEqualStrings(expected, result.stdout);
+    try std.testing.expectEqualStrings("", result.stderr);
+}
+
+test "demo writes the rectangle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const path = try std.fmt.allocPrint(allocator, "{s}/frame.ppm", .{path_buf[0..path_len]});
+    defer allocator.free(path);
+    const result = try std.process.run(allocator, io, .{
+        .argv = &.{ exePath(), "demo", "--frames", "1", "--out", path },
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expect(result.term == .exited and result.term.exited == 0);
+    const ppm = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4096));
+    defer allocator.free(ppm);
+    try std.testing.expect(std.mem.startsWith(u8, ppm, "P6\n8 8\n255\n"));
+    try std.testing.expectEqual(@as(u8, 255), ppm[ppm.len - 192]);
+    try std.testing.expectEqual(@as(u8, 0), ppm[ppm.len - 191]);
+}

@@ -1,0 +1,55 @@
+const std = @import("std");
+
+fn linkWindow(mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag != .macos) return;
+    mod.link_libc = true;
+    mod.linkFramework("AppKit", .{});
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const mod = b.addModule("ultra64", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    exe_mod.addImport("ultra64", mod);
+    linkWindow(exe_mod, target);
+    const exe = b.addExecutable(.{ .name = "ultra64", .root_module = exe_mod });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    if (b.args) |args| run_cmd.addArgs(args);
+    const run_step = b.step("run", "Run ultra64");
+    run_step.dependOn(&run_cmd.step);
+
+    const lib_tests = b.addTest(.{ .root_module = mod });
+    const run_lib_tests = b.addRunArtifact(lib_tests);
+
+    const options = b.addOptions();
+    options.addOptionPath("ultra64_exe", exe.getEmittedBin());
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ultra64", .module = mod },
+            .{ .name = "build_options", .module = options.createModule() },
+        },
+    });
+    linkWindow(cli_mod, target);
+    const cli_tests = b.addTest(.{ .root_module = cli_mod });
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+
+    const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&run_lib_tests.step);
+    test_step.dependOn(&run_cli_tests.step);
+}

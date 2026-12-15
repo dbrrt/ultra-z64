@@ -1,0 +1,133 @@
+//! Video interface. Identity scale only. 16-bit and 32-bit frames.
+
+const mi_mod = @import("mi.zig");
+const cop0_mod = @import("cop0.zig");
+
+pub const Rgba = struct { r: u8, g: u8, b: u8, a: u8 };
+
+pub const PresentError = error{ BadMode, BadScale, BadRange, PastMemory };
+
+pub const Vi = struct {
+    control: u32 = 0,
+    origin: u32 = 0,
+    width: u32 = 0,
+    interrupt: u32 = 0,
+    line: u32 = 0,
+    burst: u32 = 0,
+    vsync: u32 = 0,
+    hsync: u32 = 0,
+    leap: u32 = 0,
+    vburst: u32 = 0,
+    hrange: u32 = 0,
+    vrange: u32 = 0,
+    hscale: u32 = 0,
+    vscale: u32 = 0,
+
+    pub fn read(self: *const Vi, offset: u32) ?u32 {
+        return switch (offset) {
+            0x00 => self.control,
+            0x04 => self.origin,
+            0x08 => self.width,
+            0x0C => self.interrupt,
+            0x10 => self.line,
+            0x14 => self.burst,
+            0x18 => self.vsync,
+            0x1C => self.hsync,
+            0x20 => self.leap,
+            0x24 => self.hrange,
+            0x28 => self.vrange,
+            0x2C => self.vburst,
+            0x30 => self.hscale,
+            0x34 => self.vscale,
+            else => if (offset < 0x38) 0 else null,
+        };
+    }
+
+    pub fn write(self: *Vi, mi: *mi_mod.Mi, cop0: *cop0_mod.Cop0, offset: u32, value: u32) bool {
+        switch (offset) {
+            0x00 => self.control = value,
+            0x04 => self.origin = value & 0xFFFFFF,
+            0x08 => self.width = value,
+            0x0C => self.interrupt = value,
+            0x10 => {
+                self.line = value;
+                self.publish(mi, cop0);
+            },
+            0x14 => self.burst = value,
+            0x18 => self.vsync = value,
+            0x1C => self.hsync = value,
+            0x20 => self.leap = value,
+            0x24 => self.hrange = value,
+            0x28 => self.vrange = value,
+            0x2C => self.vburst = value,
+            0x30 => self.hscale = value,
+            0x34 => self.vscale = value,
+            else => return offset < 0x38,
+        }
+        return true;
+    }
+
+    pub fn publish(self: *const Vi, mi: *mi_mod.Mi, cop0: *cop0_mod.Cop0) void {
+        if (self.line == self.interrupt) mi.pending |= mi_mod.Mi.vi_bit else mi.pending &= ~mi_mod.Mi.vi_bit;
+        mi.sync(cop0);
+    }
+
+    pub fn geometry(self: *const Vi) PresentError!struct { width: u32, height: u32 } {
+        const size = self.control & 3;
+        if (size == 0) return .{ .width = 0, .height = 0 };
+        if (size != 2 and size != 3) return error.BadMode;
+        const start = (self.vrange >> 16) & 0x3FF;
+        const end = self.vrange & 0x3FF;
+        if (end <= start) return error.BadRange;
+        const height = (end - start) / 2;
+        if (self.width == 0 or height == 0) return error.BadRange;
+        return .{ .width = self.width, .height = height };
+    }
+
+    pub fn present(self: *const Vi, rdram: []const u8, out: []Rgba) PresentError!u32 {
+        if (self.control & 3 == 0) return 0;
+        const geo = try self.geometry();
+        const count = geo.width * geo.height;
+        if (out.len < count) return error.PastMemory;
+        const bpp: u32 = if (self.control & 3 == 3) 4 else 2;
+        const bytes = @as(u64, count) * bpp;
+        if (@as(u64, self.origin) + bytes > rdram.len) return error.PastMemory;
+        var index: u32 = 0;
+        while (index < count) : (index += 1) {
+            const at: usize = self.origin + index * bpp;
+            out[index] = if (bpp == 4) rgba32(rdram[at..][0..4]) else rgba16(stdRead16(rdram[at..][0..2]));
+        }
+        return count;
+    }
+};
+
+fn rgba16(pixel: u16) Rgba {
+    return .{
+        .r = expand5(@truncate(pixel >> 11)),
+        .g = expand5(@truncate(pixel >> 6)),
+        .b = expand5(@truncate(pixel >> 1)),
+        .a = if (pixel & 1 == 0) 0 else 255,
+    };
+}
+
+fn rgba32(bytes: []const u8) Rgba {
+    return .{ .r = bytes[0], .g = bytes[1], .b = bytes[2], .a = bytes[3] };
+}
+
+fn expand5(value: u5) u8 {
+    return (@as(u8, value) << 3) | (@as(u8, value) >> 2);
+}
+
+fn stdRead16(bytes: *const [2]u8) u16 {
+    return @import("std").mem.readInt(u16, bytes, .big);
+}
+
+test "a red 16-bit pixel expands by repeating its top bits" {
+    const pixel = rgba16(0xF800);
+    try @import("std").testing.expectEqual(@as(u8, 255), pixel.r);
+    try @import("std").testing.expectEqual(@as(u8, 0), pixel.g);
+    try @import("std").testing.expectEqual(@as(u8, 0), pixel.b);
+    try @import("std").testing.expectEqual(@as(u8, 0), pixel.a);
+    const green = rgba16(0x07C0);
+    try @import("std").testing.expectEqual(@as(u8, 255), green.g);
+}
