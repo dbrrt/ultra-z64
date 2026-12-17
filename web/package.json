@@ -11,6 +11,6 @@
     "prebuild": "npm run wasm"
   },
   "dependencies": {
-    "astro": "^5.16.0"
+    "astro": "^7.5.2"
   }
 }
