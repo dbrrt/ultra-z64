@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://ziglang.org/download/"><img alt="Zig 0.16.0" src="https://img.shields.io/badge/zig-0.16.0-f7a41d.svg" /></a>
-  <a href="https://github.com/dbrrt/ultra-z64/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/dbrrt/ultra-z64/ci.yml?branch=main&label=tests" /></a>
+  <a href="https://github.com/dbrrt/zig-ultra64/actions/workflows/test.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/dbrrt/zig-ultra64/test.yml?branch=main&label=tests" /></a>
 </p>
 
 <p align="center">
@@ -47,9 +47,7 @@ A checkout can use `.ultra64 = .{ .path = "../zig-ultra64" }` instead of a fetch
 ## Features
 
 - The `ultra64` module borrows the cartridge bytes you pass in.
-- The `ultra64` command boots that image, writes a PPM, or opens a window.
-- On macOS the window shows the frame. The close button ends the run.
-- Other systems report that they cannot open a window.
+- The `ultra64` command boots that image, writes a PPM, or opens a window on macOS.
 - `zig build wasm` builds the browser player.
 
 ## Quick start
@@ -62,9 +60,7 @@ just dev
 
 ## Usage
 
-`header` prints the cartridge header. `demo` shows the built-in rectangle. `run` boots a file.
-
-A window with no frame count runs until you close it. A file-only run stops after 2000000 instructions. On macOS the picture fills the window. Move the pointer to the top edge, or press Escape, to show File, Settings, and Help. On macOS the window plays the cartridge audio. Settings → Audio chooses stereo, mono, the left channel, the right channel, or off.
+`header` prints the cartridge header. `demo` shows the built-in rectangle. `run` boots a file. On macOS, `--window` shows the frame and plays audio; Escape opens the menu.
 
 | Name | What it does |
 | --- | --- |
@@ -76,7 +72,7 @@ A window with no frame count runs until you close it. A file-only run stops afte
 | `--memory N` | Memory size in MiB |
 | `--video ntsc\|pal\|mpal` | Video standard |
 
-Arrows are the pad, WASD is the stick, X is A, C is B, Z is Z, Return is Start, Q is L, and E is R. Escape shows the menu.
+Arrows are the pad, WASD is the stick, X is A, C is B, Z is Z, Return is Start, Q is L, and E is R.
 
 ## Build from source
 
