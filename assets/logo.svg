@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 300" width="1024" height="300">
+  <rect width="1024" height="300" fill="#000000" />
+  <g transform="translate(512, 150)" font-family="&#39;Arial Black&#39;, &#39;Impact&#39;, sans-serif" font-weight="900" font-size="145" text-anchor="middle" dominant-baseline="central" letter-spacing="4">
+    
+    <g fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linejoin="round" stroke-linecap="round">
+      <text x="-385" y="0">u</text>
+      <text x="-295" y="0">l</text>
+      <text x="-225" y="0">t</text>
+      <text x="-150" y="0">r</text>
+      <text x="-65" y="0">a</text>
+      <text x="20" y="0">-</text>
+      <text x="105" y="0">z</text>
+      <text x="220" y="0">6</text>
+      <text x="345" y="0">4</text>
+    </g>
+    
+    <g fill="none" stroke="#0B1120" stroke-width="10" stroke-linejoin="round" stroke-linecap="round">
+      <text x="-385" y="0">u</text>
+      <text x="-295" y="0">l</text>
+      <text x="-225" y="0">t</text>
+      <text x="-150" y="0">r</text>
+      <text x="-65" y="0">a</text>
+      <text x="20" y="0">-</text>
+      <text x="105" y="0">z</text>
+      <text x="220" y="0">6</text>
+      <text x="345" y="0">4</text>
+    </g>
+    
+    <text x="-385" y="0" fill="#E60012">u</text>
+    <text x="-295" y="0" fill="#0052D4">l</text>
+    <text x="-225" y="0" fill="#009E49">t</text>
+    <text x="-150" y="0" fill="#FFC000">r</text>
+    <text x="-65" y="0" fill="#E60012">a</text>
+    <text x="20" y="0" fill="#FFC000">-</text>
+    <text x="105" y="0" fill="#0052D4">z</text>
+    <text x="220" y="0" fill="#009E49">6</text>
+    <text x="345" y="0" fill="#FFC000">4</text>
+  </g>
+</svg>
