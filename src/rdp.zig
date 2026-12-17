@@ -1,5 +1,11 @@
-//! RDP command port. A list becomes a trace. Fill and copy rectangles paint.
-//! A one-cycle textured triangle, with no depth, paints nearest 16-bit texels.
+//! RDP command port. A list becomes a trace. Fill, copy, and primitive rectangles paint.
+//! Mode bit 6 blends the primitive color with the stored pixel at half.
+//! A one-cycle textured triangle paints nearest 16-bit texels. A smaller 16-bit depth wins.
+//! A one-cycle texture rectangle replaces the pixel with the nearest 16-bit texel.
+//! Clamp with mask 0 repeats the edge texel.
+//! A flat or horizontally sloped shade paints a triangle. Intensity and color-index texels expand.
+//! Environment color and one channel multiply are selected by the combiner word.
+//! Intensity-alpha and one 32-bit texel paint. YUV writes nothing. Fog, blend, key, and convert are stored.
 
 const std = @import("std");
 const mi_mod = @import("mi.zig");
@@ -30,6 +36,12 @@ const Tile = struct {
     mask_t: u4 = 0,
     shift_s: u4 = 0,
     shift_t: u4 = 0,
+    sl: u12 = 0,
+    tl: u12 = 0,
+    sh: u12 = 0,
+    th: u12 = 0,
+    /// Set when Load Block placed this tile. The bytes stay in the order they were loaded.
+    block: bool = false,
 };
 
 const Bounds = struct {
@@ -49,6 +61,9 @@ pub const Rdp = struct {
     flush: bool = false,
     start_pending: bool = false,
     pipe_busy: bool = false,
+    /// Set while the RSP is writing this register. A full sync then waits for the task-done break, so the main processor sees the signal and the display interrupt together.
+    hold_dp: bool = false,
+    dp_late: bool = false,
     commands: std.ArrayList(Command) = .empty,
     words: std.ArrayList(u64) = .empty,
     span: [4]u32 = .{ 0, 0, 0, 0 },
@@ -58,18 +73,48 @@ pub const Rdp = struct {
     color_width: u32 = 1,
     color_addr: u32 = 0,
     fill_color: u32 = 0,
+    prim_set: bool = false,
+    prim_r: u8 = 0,
+    prim_g: u8 = 0,
+    prim_b: u8 = 0,
+    prim_a: u8 = 0,
+    prim_lod: u8 = 0,
+    prim_z: u16 = 0,
+    env_set: bool = false,
+    env_r: u8 = 0,
+    env_g: u8 = 0,
+    env_b: u8 = 0,
+    env_a: u8 = 0,
+    fog_r: u8 = 0,
+    fog_g: u8 = 0,
+    fog_b: u8 = 0,
+    blend_r: u8 = 0,
+    blend_g: u8 = 0,
+    blend_b: u8 = 0,
+    key_gb: u64 = 0,
+    key_r: u64 = 0,
+    convert: u64 = 0,
+    combine_set: bool = false,
+    combine: u64 = 0,
+    tlut_len: u32 = 0,
+    z_set: bool = false,
+    z_size: u2 = 0,
+    z_width: u32 = 1,
+    z_addr: u32 = 0,
+    /// gsDPSetDepthImage carries only an address. The buffer is 16-bit and matches the color image width.
+    z_follow_color: bool = false,
     scissor_ulx: u12 = 0,
     scissor_uly: u12 = 0,
     scissor_lrx: u12 = 0,
     scissor_lry: u12 = 0,
     modes: u64 = 0,
-    tiles: [8]Tile = [_]Tile{.{}} ** 8,
+    tiles: [8]Tile = @splat(.{}),
     tex_set: bool = false,
     tex_format: u3 = 0,
     tex_size: u2 = 0,
     tex_width: u32 = 1,
     tex_addr: u32 = 0,
-    tmem: [4096]u8 = .{0} ** 4096,
+    tmem: [4096]u8 = @splat(0),
 
     pub fn deinit(self: *Rdp) void {
         self.commands.deinit(self.allocator);
@@ -112,6 +157,14 @@ pub const Rdp = struct {
         return true;
     }
 
+    fn noteSync(self: *Rdp, mi: *mi_mod.Mi) void {
+        if (self.hold_dp) {
+            self.dp_late = true;
+            return;
+        }
+        mi.pending |= mi_mod.Mi.dp_bit;
+    }
+
     fn status(self: *const Rdp) u32 {
         var word: u32 = 0;
         if (self.xbus) word |= 1;
@@ -135,10 +188,26 @@ pub const Rdp = struct {
             return;
         }
         const from = if (self.start_pending) self.start else self.current;
-        if (requested < from) return error.Range;
-        try self.preflight(from, requested, rdram, dmem);
+        // The pointer can move backward when the buffer wraps. That write stores the new end and does not fault the processor.
+        if (requested < from) {
+            self.end = requested;
+            return;
+        }
+        const accepted = try self.preflight(from, requested, rdram, dmem);
+        // The trace is only the list just run. Keeping every list allocates until the machine stops.
+        self.commands.clearRetainingCapacity();
+        self.words.clearRetainingCapacity();
         self.end = requested;
-        try self.commit(from, requested, rdram, dmem, mi);
+        // A command this rasterizer skips is still consumed. Leaving current behind makes the signal processor send the same list again, and the castle grounds never leave that frame.
+        self.commit(from, accepted, rdram, dmem, mi) catch |err| {
+            if (err != error.Refused) return err;
+            // The signal processor keeps sending while current stays put. A direct write still reports the refusal.
+            if (self.hold_dp) {
+                self.current = requested;
+                self.start_pending = false;
+            }
+            return err;
+        };
         self.current = requested;
         self.start_pending = false;
     }
@@ -163,24 +232,45 @@ pub const Rdp = struct {
 
     fn transfer(self: *Rdp, rdram: []u8, dmem: []const u8, mi: *mi_mod.Mi) Error!void {
         const from = if (self.start_pending) self.start else self.current;
-        if (self.end < from) return error.Range;
-        try self.preflight(from, self.end, rdram, dmem);
-        try self.commit(from, self.end, rdram, dmem, mi);
-        self.current = self.end;
+        if (self.end < from) {
+            self.current = self.end;
+            self.start_pending = false;
+            return;
+        }
+        const accepted = try self.preflight(from, self.end, rdram, dmem);
+        const done = self.end;
+        self.commit(from, accepted, rdram, dmem, mi) catch |err| {
+            if (err != error.Refused) return err;
+            if (self.hold_dp) {
+                self.current = done;
+                self.start_pending = false;
+            }
+            return err;
+        };
+        self.current = done;
         self.start_pending = false;
     }
 
-    fn preflight(self: *const Rdp, from: u32, to: u32, rdram: []const u8, dmem: []const u8) Error!void {
+    fn preflight(self: *const Rdp, from: u32, to: u32, rdram: []const u8, dmem: []const u8) Error!u32 {
         var at = from;
         while (at < to) {
-            if (to - at < 8) return error.Short;
-            const first = try self.wordAt(at, rdram, dmem);
+            if (to - at < 8) return if (at == from) error.Short else at;
+            const first = self.wordAt(at, rdram, dmem) catch |err| return if (at == from) err else at;
             const nbytes = wordsOf(@truncate(first >> 56)) * 8;
-            if (to - at < nbytes) return error.Short;
+            if (to - at < nbytes) return if (at == from) error.Short else at;
             var step: u32 = 8;
-            while (step < nbytes) : (step += 8) _ = try self.wordAt(at + step, rdram, dmem);
+            var ahead = false;
+            while (step < nbytes) : (step += 8) {
+                _ = self.wordAt(at + step, rdram, dmem) catch |err| {
+                    if (at == from) return err;
+                    ahead = true;
+                    break;
+                };
+            }
+            if (ahead) return at;
             at += nbytes;
         }
+        return at;
     }
 
     fn commit(self: *Rdp, from: u32, to: u32, rdram: []u8, dmem: []const u8, mi: *mi_mod.Mi) Error!void {
@@ -195,11 +285,30 @@ pub const Rdp = struct {
                 try self.words.append(self.allocator, try self.wordAt(at + index * 8, rdram, dmem));
             }
             try self.commands.append(self.allocator, .{ .op = op, .at = origin, .len = len });
-            if (op == 0x29) {
-                self.pipe_busy = false;
-                mi.pending |= mi_mod.Mi.dp_bit;
-            } else self.pipe_busy = true;
-            try apply(self, op, self.words.items[origin..][0..len], rdram);
+            if (op == 0x26 or op == 0x27 or op == 0x28 or op == 0x29) self.pipe_busy = false else self.pipe_busy = true;
+            if (op == 0x29) self.noteSync(mi);
+            apply(self, op, self.words.items[origin..][0..len], rdram) catch |err| {
+                if (err != error.Refused) return err;
+                at += len * 8;
+                while (at < to) {
+                    const later = try self.wordAt(at, rdram, dmem);
+                    const later_op: u6 = @truncate(later >> 56);
+                    const later_len = wordsOf(later_op);
+                    const later_at: u32 = @intCast(self.words.items.len);
+                    var step: u32 = 0;
+                    while (step < later_len) : (step += 1) {
+                        try self.words.append(self.allocator, try self.wordAt(at + step * 8, rdram, dmem));
+                    }
+                    try self.commands.append(self.allocator, .{ .op = later_op, .at = later_at, .len = later_len });
+                    if (later_op == 0x26 or later_op == 0x27 or later_op == 0x28 or later_op == 0x29) self.pipe_busy = false else self.pipe_busy = true;
+                    if (later_op == 0x29) self.noteSync(mi);
+                    apply(self, later_op, self.words.items[later_at..][0..later_len], rdram) catch |later_err| {
+                        if (later_err != error.Refused) return later_err;
+                    };
+                    at += later_len * 8;
+                }
+                return error.Refused;
+            };
             at += len * 8;
         }
     }
@@ -237,7 +346,11 @@ fn apply(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const word = words[0];
     switch (op) {
         0x08...0x0F => try paintTriangle(self, op, words, rdram),
+        0x00, 0x28 => {},
         0x24, 0x25, 0x36 => try paint(self, op, words, rdram),
+        0x2A => self.key_gb = word,
+        0x2B => self.key_r = word,
+        0x2C => self.convert = word,
         0x2D => {
             self.scissor_ulx = corner(word, 44);
             self.scissor_uly = corner(word, 32);
@@ -245,14 +358,62 @@ fn apply(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
             self.scissor_lry = corner(word, 0);
         },
         0x2F => self.modes = word,
+        0x32 => storeTileSize(self, word),
         0x33 => try loadBlock(self, word, rdram),
         0x34 => try loadTile(self, word, rdram),
+        0x30 => try loadTlut(self, word, rdram),
         0x35 => storeTile(self, word),
+        0x2E => self.prim_z = @truncate(word >> 16),
         0x37 => self.fill_color = @truncate(word),
+        0x38 => storeRgb(word, &self.fog_r, &self.fog_g, &self.fog_b),
+        0x39 => storeRgb(word, &self.blend_r, &self.blend_g, &self.blend_b),
+        0x3A => {
+            self.prim_set = true;
+            self.prim_lod = @truncate(word >> 40);
+            self.prim_r = @truncate(word >> 24);
+            self.prim_g = @truncate(word >> 16);
+            self.prim_b = @truncate(word >> 8);
+            self.prim_a = @truncate(word);
+        },
+        0x3B => {
+            self.env_set = true;
+            self.env_r = @truncate(word >> 24);
+            self.env_g = @truncate(word >> 16);
+            self.env_b = @truncate(word >> 8);
+            self.env_a = @truncate(word);
+        },
+        0x3C => {
+            self.combine_set = true;
+            self.combine = word;
+        },
         0x3D => storeTexture(self, word),
+        0x3E => storeDepth(self, word),
         0x3F => storeColor(self, word),
         else => {},
     }
+}
+
+fn storeRgb(word: u64, r: *u8, g: *u8, b: *u8) void {
+    r.* = @truncate(word >> 16);
+    g.* = @truncate(word >> 8);
+    b.* = @truncate(word);
+}
+
+fn storeDepth(self: *Rdp, word: u64) void {
+    self.z_set = true;
+    const siz: u2 = @truncate(word >> 51);
+    const span = @as(u32, @truncate(word >> 32)) & 0x3FF;
+    // The depth-image command in the display list is only an address. Size and width are zero; the buffer is 16-bit and as wide as the color image.
+    if (siz == 0 and span == 0) {
+        self.z_size = 2;
+        self.z_width = if (self.color_width == 0) 1 else self.color_width;
+        self.z_follow_color = true;
+    } else {
+        self.z_size = siz;
+        self.z_width = span + 1;
+        self.z_follow_color = false;
+    }
+    self.z_addr = @as(u32, @truncate(word)) & 0xFFFFFF;
 }
 
 fn storeColor(self: *Rdp, word: u64) void {
@@ -261,6 +422,7 @@ fn storeColor(self: *Rdp, word: u64) void {
     self.color_size = @truncate(word >> 51);
     self.color_width = (@as(u32, @truncate(word >> 32)) & 0x3FF) + 1;
     self.color_addr = @as(u32, @truncate(word)) & 0xFFFFFF;
+    if (self.z_follow_color) self.z_width = self.color_width;
 }
 
 fn storeTexture(self: *Rdp, word: u64) void {
@@ -269,6 +431,14 @@ fn storeTexture(self: *Rdp, word: u64) void {
     self.tex_size = @truncate(word >> 51);
     self.tex_width = (@as(u32, @truncate(word >> 32)) & 0x3FF) + 1;
     self.tex_addr = @as(u32, @truncate(word)) & 0xFFFFFF;
+}
+
+fn storeTileSize(self: *Rdp, word: u64) void {
+    const index: u3 = @truncate(word >> 24);
+    self.tiles[index].sl = @truncate(word >> 44);
+    self.tiles[index].tl = @truncate(word >> 32);
+    self.tiles[index].sh = @truncate(word >> 12);
+    self.tiles[index].th = @truncate(word);
 }
 
 fn storeTile(self: *Rdp, word: u64) void {
@@ -292,14 +462,812 @@ fn storeTile(self: *Rdp, word: u64) void {
 
 const Span = struct { s: i32, t: i32, x: i32, y: i32 };
 
+fn shadeChan(base: u32, dx: u32, x: i32) Error!u8 {
+    const sum = @as(i64, @as(i32, @bitCast(base))) + @as(i64, @as(i32, @bitCast(dx))) * x;
+    if (sum & 0xFFFF != 0) return error.Refused;
+    const whole = sum >> 16;
+    if (whole < 0 or whole > 255) return error.Refused;
+    return @intCast(whole);
+}
+
+fn paintShade(self: *Rdp, words: []const u64, rdram: []u8) Error!void {
+    const op: u6 = @truncate(words[0] >> 56);
+    const cycle: u2 = @truncate(self.modes >> 52);
+    if (cycle != 0 or op & 2 != 0 or op & 1 != 0) return;
+    if (!self.color_set) return;
+    if (self.color_format != 0 or self.color_size != 2) return error.Refused;
+    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1 or (self.modes & 1) == 1) return error.Refused;
+    if (words.len < 12) return error.Short;
+    if (words[8] != 0 or words[9] != 0 or words[10] != 0 or words[11] != 0) return error.Refused;
+    const drdx: u32 = @truncate(words[6] >> 32);
+    if (@as(u32, @truncate(words[6])) != 0 or words[7] != 0) return error.Refused;
+    const header = words[0];
+    const yh = fixed14(header, 32);
+    const ym = fixed14(header, 16);
+    const yl = fixed14(header, 0);
+    const xh = fixed16(words[2], true);
+    const xm = fixed16(words[3], true);
+    const xl = fixed16(words[1], true);
+    const dxh = fixed16(words[2], false);
+    const dxm = fixed16(words[3], false);
+    const dxl = fixed16(words[1], false);
+    if ((yh | ym | yl) & 3 != 0) return error.Refused;
+    if ((xh | xm | xl | dxh | dxm | dxl) & 0xFFFF != 0) return error.Refused;
+    const y0 = yh >> 2;
+    const y1 = yl >> 2;
+    const ym_px = ym >> 2;
+    const xh_left = (header >> 55) & 1 == 1;
+    const Px = struct { x: i32, y: i32, r: u8, g: u8, b: u8, a: u8 };
+    var painted: [64]Px = undefined;
+    var count: usize = 0;
+    var y = y0;
+    var walk_xh = xh;
+    var walk_xm = xm;
+    var walk_xl = xl;
+    while (y < y1) : (y += 1) {
+        const major = walk_xh >> 16;
+        const minor = if (y < ym_px) walk_xm >> 16 else walk_xl >> 16;
+        const left = if (xh_left) major else minor;
+        const right = if (xh_left) minor else major;
+        var x = left;
+        while (x < right) : (x += 1) {
+            if (!inside(self, x, y)) continue;
+            if (count == painted.len) return error.Refused;
+            if (dest(self, x, y, 2, rdram.len) == null) return error.Refused;
+            painted[count] = .{
+                .x = x,
+                .y = y,
+                .r = try shadeChan(@truncate(words[4] >> 32), drdx, x - left),
+                .g = try shadeChan(@truncate(words[4]), 0, 0),
+                .b = try shadeChan(@truncate(words[5] >> 32), 0, 0),
+                .a = try shadeChan(@truncate(words[5]), 0, 0),
+            };
+            count += 1;
+        }
+        walk_xh += dxh;
+        walk_xm += dxm;
+        walk_xl += dxl;
+    }
+    for (painted[0..count]) |px| {
+        if (!nearer(self, px.x, px.y, rdram)) continue;
+        const at = dest(self, px.x, px.y, 2, rdram.len).?;
+        var color_word = pack555(px.r, px.g, px.b);
+        if (px.a != 0) color_word |= 1;
+        std.mem.writeInt(u16, rdram[at..][0..2], color_word, .big);
+    }
+}
+
+/// A triangle that carries depth uses the machine's edge order: the top is the low half of the word and the bottom is the high half. The lower edge starts at the middle vertex. Texture coordinates are s10.21 and are divided by w.
+fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
+    if (!self.color_set or self.color_format != 0 or self.color_size != 2) return;
+    if (words.len < 4) return;
+    const header = words[0];
+    const yl = fixed14(header, 32);
+    const ym = fixed14(header, 16);
+    const yh = fixed14(header, 0);
+    const xh = fixed16(words[2], true);
+    const xm = fixed16(words[3], true);
+    const xl = fixed16(words[1], true);
+    const dxh = fixed16(words[2], false);
+    const dxm = fixed16(words[3], false);
+    const dxl = fixed16(words[1], false);
+    const y0 = yh >> 2;
+    // The bottom edge belongs to this triangle when it falls inside the scanline. Dropping that row opens a line across the mesh.
+    const y1 = if ((yl & 3) != 0) (yl >> 2) + 1 else (yl >> 2);
+    const clip_top = edge(self.scissor_uly, false);
+    const clip_bot = edge(self.scissor_lry, true);
+    const clip_left = edge(self.scissor_ulx, false);
+    const clip_right = edge(self.scissor_lrx, true);
+    // A triangle that starts above the scissor is still visible. Dropping it on height leaves holes.
+    if (y0 >= y1 or y1 <= clip_top or y0 >= clip_bot) return;
+    const ym_px = ym >> 2;
+    const xh_left = (header >> 55) & 1 == 1;
+    const tile = self.tiles[@as(u3, @truncate(header >> 48))];
+    const textured = op & 2 != 0;
+    const shaded = op & 4 != 0;
+    const tex_at: usize = if (shaded) 12 else 4;
+    var s_edge: i64 = 0;
+    var t_edge: i64 = 0;
+    var w_edge: i64 = 1 << 21;
+    var dsdx: i64 = 0;
+    var dtdx: i64 = 0;
+    var dwdx: i64 = 0;
+    var dsde: i64 = 0;
+    var dtde: i64 = 0;
+    var dwde: i64 = 0;
+    if (textured and words.len >= tex_at + 8) {
+        const tex = words[tex_at..];
+        s_edge = coeff32(tex[0], 48, tex[2], 48);
+        t_edge = coeff32(tex[0], 32, tex[2], 32);
+        w_edge = coeff32(tex[0], 16, tex[2], 16);
+        dsdx = coeff32(tex[1], 48, tex[3], 48);
+        dtdx = coeff32(tex[1], 32, tex[3], 32);
+        dwdx = coeff32(tex[1], 16, tex[3], 16);
+        dsde = coeff32(tex[4], 48, tex[6], 48);
+        dtde = coeff32(tex[4], 32, tex[6], 32);
+        dwde = coeff32(tex[4], 16, tex[6], 16);
+    }
+    var r_edge: i64 = 0;
+    var g_edge: i64 = 0;
+    var b_edge: i64 = 0;
+    var a_edge: i64 = 0;
+    var drdx: i64 = 0;
+    var dgdx: i64 = 0;
+    var dbdx: i64 = 0;
+    var dadx: i64 = 0;
+    var drde: i64 = 0;
+    var dgde: i64 = 0;
+    var dbde: i64 = 0;
+    var dade: i64 = 0;
+    if (shaded and words.len >= 12) {
+        const shade = words[4..12];
+        r_edge = coeff32(shade[0], 48, shade[2], 48);
+        g_edge = coeff32(shade[0], 32, shade[2], 32);
+        b_edge = coeff32(shade[0], 16, shade[2], 16);
+        a_edge = coeff32(shade[0], 0, shade[2], 0);
+        drdx = coeff32(shade[1], 48, shade[3], 48);
+        dgdx = coeff32(shade[1], 32, shade[3], 32);
+        dbdx = coeff32(shade[1], 16, shade[3], 16);
+        dadx = coeff32(shade[1], 0, shade[3], 0);
+        drde = coeff32(shade[4], 48, shade[6], 48);
+        dgde = coeff32(shade[4], 32, shade[6], 32);
+        dbde = coeff32(shade[4], 16, shade[6], 16);
+        dade = coeff32(shade[4], 0, shade[6], 0);
+    }
+    var z_at: usize = 4;
+    if (shaded) z_at += 8;
+    if (textured) z_at += 8;
+    var z_edge: i64 = 0;
+    var dzdx: i64 = 0;
+    var dzde: i64 = 0;
+    const z_on = words.len >= z_at + 2 and self.z_set and self.z_size == 2;
+    if (z_on) {
+        z_edge = @as(i64, @as(i32, @bitCast(@as(u32, @truncate(words[z_at] >> 32)))));
+        dzdx = @as(i64, @as(i32, @bitCast(@as(u32, @truncate(words[z_at])))));
+        dzde = @as(i64, @as(i32, @bitCast(@as(u32, @truncate(words[z_at + 1] >> 32)))));
+    }
+    const compare_z = z_on and (self.modes & (1 << 4)) != 0;
+    const write_z = z_on and (self.modes & (1 << 5)) != 0;
+    const persp = (self.modes & (@as(u64, 1) << 51)) != 0;
+    const flat = primRgb(self);
+    var y: i32 = y0;
+    // XH, XM, and the attributes are valid at the fractional yh. XL is valid at the fractional ym.
+    // Step them onto the integer scanline so a shared edge covers the same pixels in both triangles.
+    var walk_xh: i64 = pull(xh, dxh, yh & 3);
+    var walk_xm: i64 = pull(xm, dxm, yh & 3);
+    var walk_xl: i64 = pull(xl, dxl, ym & 3);
+    const yh_pull: i32 = yh & 3;
+    s_edge = pull(s_edge, dsde, yh_pull);
+    t_edge = pull(t_edge, dtde, yh_pull);
+    w_edge = pull(w_edge, dwde, yh_pull);
+    r_edge = pull(r_edge, drde, yh_pull);
+    g_edge = pull(g_edge, dgde, yh_pull);
+    b_edge = pull(b_edge, dbde, yh_pull);
+    a_edge = pull(a_edge, dade, yh_pull);
+    z_edge = pull(z_edge, dzde, yh_pull);
+    // Coefficients are valid at the integer yh. Jump the hidden rows above the scissor in one step.
+    if (y < clip_top) {
+        const mid: i32 = if (ym_px < clip_top) ym_px else clip_top;
+        if (y < mid) {
+            const skip: i64 = @intCast(mid - y);
+            walk_xh += skip * dxh;
+            walk_xm += skip * dxm;
+            s_edge += skip * dsde;
+            t_edge += skip * dtde;
+            w_edge += skip * dwde;
+            r_edge += skip * drde;
+            g_edge += skip * dgde;
+            b_edge += skip * dbde;
+            a_edge += skip * dade;
+            z_edge += skip * dzde;
+            y = mid;
+        }
+        if (y < clip_top) {
+            const skip: i64 = @intCast(clip_top - y);
+            walk_xh += skip * dxh;
+            walk_xl += skip * dxl;
+            s_edge += skip * dsde;
+            t_edge += skip * dtde;
+            w_edge += skip * dwde;
+            r_edge += skip * drde;
+            g_edge += skip * dgde;
+            b_edge += skip * dbde;
+            a_edge += skip * dade;
+            z_edge += skip * dzde;
+            y = clip_top;
+        }
+    }
+    const y_end: i32 = if (y1 < clip_bot) y1 else clip_bot;
+    while (y < y_end) : (y += 1) {
+        // A scanline is four subpixels. Only the ones between yh and yl belong to this triangle. The edge is stored at yh, so measuring it from the top of the row paints the gap next to the neighbor.
+        const row = y * 4;
+        var k0: i32 = 0;
+        while (k0 < 4 and row + k0 < yh) k0 += 1;
+        var k1: i32 = 3;
+        while (k1 >= k0 and row + k1 >= yl) k1 -= 1;
+        if (k0 <= k1) {
+            const major0 = atSub(walk_xh, dxh, k0);
+            const major1 = atSub(walk_xh, dxh, k1);
+            const minor0 = if (row + k0 < ym) atSub(walk_xm, dxm, k0) else atSub(walk_xl, dxl, k0);
+            const minor1 = if (row + k1 < ym) atSub(walk_xm, dxm, k1) else atSub(walk_xl, dxl, k1);
+            const major_far = edgeExtent(major0, major1, !xh_left);
+            const minor_far = edgeExtent(minor0, minor1, xh_left);
+            const left0 = if (xh_left) major0 else minor0;
+            const right0 = if (xh_left) minor0 else major0;
+            const left_far = if (xh_left) major_far else minor_far;
+            const right_far = if (xh_left) minor_far else major_far;
+            const left_c = coverFrom(fit32(left0));
+            const right_c = coverFrom(fit32(right0));
+            const left = spanLo(fit32(left_far));
+            const right = spanHi(fit32(right_far));
+            const major_w = major0;
+            const y_shift: i64 = k0;
+            // An inverted span is the far side of the edge. Filling the raw range smears across the screen.
+            if (right > left) {
+                var x: i32 = if (left > clip_left) left else clip_left;
+                const x_end: i32 = if (right < clip_right + 1) right else clip_right + 1;
+                const inner_lo = left_c;
+                const inner_hi = right_c - 1;
+                const z_base = nudge(z_edge, dzde, y_shift);
+                const w_base = nudge(w_edge, dwde, y_shift);
+                const s_base = nudge(s_edge, dsde, y_shift);
+                const t_base = nudge(t_edge, dtde, y_shift);
+                const r_base = nudge(r_edge, drde, y_shift);
+                const g_base = nudge(g_edge, dgde, y_shift);
+                const b_base = nudge(b_edge, dbde, y_shift);
+                const a_base = nudge(a_edge, dade, y_shift);
+                const band = dzBand(dzdx, dzde);
+                const zmode: u2 = @truncate(self.modes >> 10);
+                const filt: u2 = @truncate(self.modes >> 44);
+                const two = @as(u2, @truncate(self.modes >> 52)) == 1;
+                var primed = false;
+                var prev_xs: i32 = 0;
+                var z_pix: i64 = 0;
+                var w_pix: i64 = 0;
+                var s_pix: i64 = 0;
+                var t_pix: i64 = 0;
+                var r_pix: i64 = 0;
+                var g_pix: i64 = 0;
+                var b_pix: i64 = 0;
+                var a_pix: i64 = 0;
+                while (x < x_end) : (x += 1) {
+                    const xs: i32 = if (inner_hi >= inner_lo) std.math.clamp(x, inner_lo, inner_hi) else x;
+                    if (!primed or xs != prev_xs + 1) {
+                        z_pix = along(z_base, dzdx, xs, major_w);
+                        w_pix = along(w_base, dwdx, xs, major_w);
+                        if (shaded) {
+                            r_pix = along(r_base, drdx, xs, major_w);
+                            g_pix = along(g_base, dgdx, xs, major_w);
+                            b_pix = along(b_base, dbdx, xs, major_w);
+                            a_pix = along(a_base, dadx, xs, major_w);
+                        }
+                        if (textured) {
+                            s_pix = along(s_base, dsdx, xs, major_w);
+                            t_pix = along(t_base, dtdx, xs, major_w);
+                        }
+                    } else {
+                        z_pix = satAdd(z_pix, dzdx);
+                        w_pix = satAdd(w_pix, dwdx);
+                        if (shaded) {
+                            r_pix = satAdd(r_pix, drdx);
+                            g_pix = satAdd(g_pix, dgdx);
+                            b_pix = satAdd(b_pix, dbdx);
+                            a_pix = satAdd(a_pix, dadx);
+                        }
+                        if (textured) {
+                            s_pix = satAdd(s_pix, dsdx);
+                            t_pix = satAdd(t_pix, dtdx);
+                        }
+                    }
+                    prev_xs = xs;
+                    primed = true;
+                    if (dest(self, x, y, 2, rdram.len)) |at| {
+                        const depth_at = z_pix;
+                        if (compare_z) {
+                            const depth = depthBits(depth_at);
+                            if (zRead(self, x, y, rdram)) |old| {
+                                if (!depthPasses(zmode, depth, old, band)) continue;
+                            }
+                        }
+                        if (persp and textured and w_pix <= 0) continue;
+                        const shade = if (shaded) Rgb{
+                            .r = clampChan(r_pix),
+                            .g = clampChan(g_pix),
+                            .b = clampChan(b_pix),
+                            .a = clampChan(a_pix),
+                        } else flat;
+                        const texel = if (textured) blk: {
+                            const numer_s = s_pix;
+                            const numer_t = t_pix;
+                        if (filt >= 2 or two) {
+                            break :blk sampleFiltered(self, tile, projectFixed(numer_s, w_pix, persp), projectFixed(numer_t, w_pix, persp), filt);
+                        }
+                        const ss = projectTexel(numer_s, w_pix, persp);
+                        const tt = projectTexel(numer_t, w_pix, persp);
+                        break :blk gameTexel(self, tile, shiftTexel(ss, tile.shift_s), shiftTexel(tt, tile.shift_t));
+                    } else null;
+                    // A missed sample is outside the tile. Painting zero there cuts a black line through the picture.
+                    if (textured and texel == null) continue;
+                    const rgb = if (self.combine_set)
+                        mixedColor(self, texel orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, shade)
+                    else if (texel) |got| (if (shaded) modulate(got, shade) else got) else shade;
+                    // Bit 0 is the alpha compare. Bit 12 is coverage-from-alpha: a clear texel is not painted, so a sprite keeps the picture behind it.
+                    if (rejectsClear(self.modes, rgb.a, textured and tile.format != 4)) continue;
+                    writeRgb(self.modes, rgb, rdram, at, false);
+                    const depth_bits = depthBits(depth_at);
+                    if (write_z) zWrite(self, x, y, depth_bits, rdram);
+                }
+            }
+            }
+        }
+        walk_xh += dxh;
+        walk_xm += dxm;
+        if (y >= ym_px) walk_xl += dxl;
+        s_edge += dsde;
+        t_edge += dtde;
+        w_edge += dwde;
+        r_edge += drde;
+        g_edge += dgde;
+        b_edge += dbde;
+        a_edge += dade;
+        z_edge += dzde;
+    }
+}
+
+/// A nearer pixel wins. Opaque, interpenetrating, and decal pixels also stay when they are still on the same surface, within the depth slope. A strict test there drops the rest of a large polygon.
+fn depthPasses(zmode: u2, depth: u16, old: u16, slope: u16) bool {
+    if (depth < old) return true;
+    if (zmode == 2) return false;
+    const delta: u16 = if (depth > old) depth - old else old - depth;
+    return delta <= slope;
+}
+
+/// The coefficient is 16.16. The compare uses the 15.3 field in bits 30:13, stored two bits coarser.
+fn depthBits(z: i64) u16 {
+    if (z <= 0) return 0xFFFF;
+    const field = z >> 13;
+    if (field >= 0x3FFFF) return 0xFFFF;
+    return @intCast(@as(u32, @intCast(field)) >> 2);
+}
+
+fn dzBand(dzdx: i64, dzde: i64) u16 {
+    const across: u64 = @abs(dzdx >> 15);
+    const down: u64 = @abs(dzde >> 15);
+    const band = @max(across, down);
+    if (band == 0) return 1;
+    if (band > 0xFFFF) return 0xFFFF;
+    return @intCast(band);
+}
+
+fn fit32(v: i64) i32 {
+    if (v > std.math.maxInt(i32)) return std.math.maxInt(i32);
+    if (v < std.math.minInt(i32)) return std.math.minInt(i32);
+    return @intCast(v);
+}
+
+/// Edge at subpixel `k` of this scanline. The walker holds the position at subpixel 0.
+fn atSub(pos: i64, slope: i64, k: i32) i64 {
+    if (k == 0) return pos;
+    return pos + @divFloor(slope * @as(i64, k), 4);
+}
+
+/// Outermost end of an edge across the subpixels that belong to this triangle. A nearly horizontal edge crosses many pixels on one row; keeping only one of them opens a gap along the silhouette.
+fn edgeExtent(start: i64, end: i64, right_side: bool) i64 {
+    if (right_side) return if (start > end) start else end;
+    return if (start < end) start else end;
+}
+
+fn nudge(edge_v: i64, slope: i64, shift: i64) i64 {
+    return edge_v + @divFloor(slope * shift, 4);
+}
+
+/// A clear texel is not painted when alpha compare is on, or when coverage comes from the texel alpha. Intensity texels have no alpha channel.
+fn rejectsClear(modes: u64, alpha: u8, has_alpha: bool) bool {
+    if (alpha != 0 or !has_alpha) return false;
+    if ((modes & 1) != 0) return true;
+    return (modes & (@as(u64, 1) << 12)) != 0;
+}
+
+/// One-cycle blend of incoming color with the pixel already stored. The sources are incoming, its alpha, memory, and one minus that alpha.
+fn blendOver(modes: u64, src: Rgb, dst: Rgb) Rgb {
+    const color_in: u2 = @truncate(modes >> 30);
+    const alpha_in: u2 = @truncate(modes >> 26);
+    const color_mem: u2 = @truncate(modes >> 22);
+    const alpha_mem: u2 = @truncate(modes >> 18);
+    if (!(color_in == 0 and alpha_in == 0 and color_mem == 1 and alpha_mem == 0)) return src;
+    const a: u16 = src.a;
+    if (a >= 255) return src;
+    if (a == 0) return dst;
+    const inv: u16 = 255 - a;
+    return .{
+        .r = @intCast((@as(u16, src.r) * a + @as(u16, dst.r) * inv) / 255),
+        .g = @intCast((@as(u16, src.g) * a + @as(u16, dst.g) * inv) / 255),
+        .b = @intCast((@as(u16, src.b) * a + @as(u16, dst.b) * inv) / 255),
+        .a = src.a,
+    };
+}
+
+fn storedRgb(rdram: []const u8, at: usize, wide: bool) Rgb {
+    if (wide) return .{ .r = rdram[at], .g = rdram[at + 1], .b = rdram[at + 2], .a = rdram[at + 3] };
+    const pixel = std.mem.readInt(u16, rdram[at..][0..2], .big);
+    return .{
+        .r = expand5(@truncate(pixel >> 11)),
+        .g = expand5(@truncate(pixel >> 6)),
+        .b = expand5(@truncate(pixel >> 1)),
+        .a = if (pixel & 1 == 0) 0 else 255,
+    };
+}
+
+fn writeRgb(modes: u64, src: Rgb, rdram: []u8, at: usize, wide: bool) void {
+    const out = blendOver(modes, src, storedRgb(rdram, at, wide));
+    if (wide) {
+        rdram[at] = out.r;
+        rdram[at + 1] = out.g;
+        rdram[at + 2] = out.b;
+        rdram[at + 3] = out.a;
+        return;
+    }
+    var color = pack555(out.r, out.g, out.b);
+    if (out.a != 0) color |= 1;
+    std.mem.writeInt(u16, rdram[at..][0..2], color, .big);
+}
+
+/// Step a coefficient from the fractional y where it was stored onto the integer scanline.
+fn pull(value: i64, slope: i64, frac: i32) i64 {
+    if (frac == 0) return value;
+    return value - @divFloor(slope * @as(i64, frac), 4);
+}
+
+/// `(numer << shift) / denom` without a 128-bit divide. A positive coefficient that fits stays in one 64-bit division. A wider one splits into quotient and remainder. A negative coefficient uses the wide divide and saturates.
+fn divTruncShift(numer: i64, comptime shift: u6, denom: i64) i64 {
+    return divShift(numer, shift, denom, false);
+}
+
+fn divFloorShift(numer: i64, comptime shift: u6, denom: i64) i64 {
+    return divShift(numer, shift, denom, true);
+}
+
+fn divShift(numer: i64, comptime shift: u6, denom: i64, floor: bool) i64 {
+    const w: i64 = if (denom == 0) 1 else denom;
+    if (numer >= 0 and w > 0) {
+        const lim = std.math.maxInt(i64) >> shift;
+        if (numer <= lim) {
+            const shifted = numer << shift;
+            return if (floor) @divFloor(shifted, w) else @divTrunc(shifted, w);
+        }
+        if (w <= lim) {
+            const q = if (floor) @divFloor(numer, w) else @divTrunc(numer, w);
+            const r: i64 = @intCast(@as(i128, numer) - @as(i128, q) * w);
+            const frac = if (floor) @divFloor(r << shift, w) else @divTrunc(r << shift, w);
+            const base = @shlWithOverflow(q, shift);
+            if (base[1] != 0) return std.math.maxInt(i64);
+            const sum = @addWithOverflow(base[0], frac);
+            if (sum[1] != 0) return std.math.maxInt(i64);
+            return sum[0];
+        }
+    }
+    const wide = if (floor)
+        @divFloor(@as(i128, numer) << shift, @as(i128, w))
+    else
+        @divTrunc(@as(i128, numer) << shift, @as(i128, w));
+    if (wide > std.math.maxInt(i64)) return std.math.maxInt(i64);
+    if (wide < std.math.minInt(i64)) return std.math.minInt(i64);
+    return @intCast(wide);
+}
+
+/// One pixel to the right adds the slope exactly. The 16.16 step divides out, so the running value matches `along`.
+fn satAdd(value: i64, delta: i64) i64 {
+    const sum: i128 = @as(i128, value) + delta;
+    if (sum > std.math.maxInt(i64)) return std.math.maxInt(i64);
+    if (sum < std.math.minInt(i64)) return std.math.minInt(i64);
+    return @intCast(sum);
+}
+
+/// Attribute at the left of pixel x. The coefficient is valid on the major edge, whose fraction is kept.
+fn along(base: i64, dedx: i64, x: i32, edge_x: i64) i64 {
+    const dist: i128 = (@as(i64, x) << 16) - edge_x;
+    const stepped = @divTrunc(dist * @as(i128, dedx), 0x10000);
+    const sum = @as(i128, base) + stepped;
+    if (sum > std.math.maxInt(i64)) return std.math.maxInt(i64);
+    if (sum < std.math.minInt(i64)) return std.math.minInt(i64);
+    return @intCast(sum);
+}
+
+/// First pixel the edge crosses, and the first pixel past the right edge.
+fn spanLo(bound: i32) i32 {
+    return @intCast(@divFloor(@as(i64, bound), 0x10000));
+}
+
+fn spanHi(bound: i32) i32 {
+    const v: i64 = bound;
+    const whole = @divFloor(v, 0x10000);
+    if (@mod(v, 0x10000) == 0) return @intCast(whole);
+    return @intCast(whole + 1);
+}
+
+/// First pixel whose center lies on or to the right of a 16.16 edge.
+fn coverFrom(bound: i32) i32 {
+    const adj = @as(i64, bound) - 0x8000;
+    if (adj >= 0) {
+        if (adj & 0xFFFF == 0) return @intCast(adj >> 16);
+        return @intCast((adj >> 16) + 1);
+    }
+    return @intCast(@divTrunc(adj, 0x10000));
+}
+
+fn coeff32(hi_word: u64, hi_shift: u6, lo_word: u64, lo_shift: u6) i64 {
+    const hi = lane16(hi_word, hi_shift);
+    const lo: u16 = @truncate(lo_word >> lo_shift);
+    return (@as(i64, hi) << 16) | lo;
+}
+
+/// Texel index. Without perspective the coefficient is s10.5 in the high bits (`>> 21`).
+/// With perspective the screen value is `(s << 10) / w`, the same scale the title mesh needs
+/// before a 16-pixel run reaches the next texel.
+fn projectTexel(numer: i64, denom: i64, persp: bool) i32 {
+    const raw: i64 = if (!persp) numer >> 21 else divTruncShift(numer, 10, denom);
+    if (raw > 4095) return 4095;
+    if (raw < -4096) return -4096;
+    return @intCast(raw);
+}
+
+const TexPos = struct { i: i32, f: u8 };
+
+/// Texel index plus the fraction toward the next texel. Eight fraction bits sit under the same integer `projectTexel` returns.
+fn projectFixed(numer: i64, denom: i64, persp: bool) TexPos {
+    const q: i64 = if (!persp) numer >> 13 else divFloorShift(numer, 18, denom);
+    const index = @divFloor(q, 256);
+    const frac = q - index * 256;
+    const i: i32 = if (index > 4095) 4095 else if (index < -4096) -4096 else @intCast(index);
+    const f: u8 = if (frac <= 0) 0 else if (frac >= 255) 255 else @intCast(frac);
+    return .{ .i = i, .f = f };
+}
+
+fn shiftPos(pos: TexPos, shift: u4) TexPos {
+    if (shift == 0) return pos;
+    const bits = (@as(i32, pos.i) << 8) | pos.f;
+    const moved: i32 = if (shift < 11) bits >> @intCast(shift) else bits << @intCast(@as(u5, 16) - shift);
+    const index = @divFloor(moved, 256);
+    return .{ .i = index, .f = @intCast(moved - index * 256) };
+}
+
+fn blendChan(a: u8, b: u8, f: u8) u8 {
+    const v = @as(u16, a) * (@as(u16, 256) - f) + @as(u16, b) * f;
+    return @intCast(v >> 8);
+}
+
+fn blendRgb(a: Rgb, b: Rgb, f: u8) Rgb {
+    return .{
+        .r = blendChan(a.r, b.r, f),
+        .g = blendChan(a.g, b.g, f),
+        .b = blendChan(a.b, b.b, f),
+        .a = blendChan(a.a, b.a, f),
+    };
+}
+
+/// Bilinear sample. A point sample leaves a hard edge between texel rows, which reads as a horizontal line across the face.
+fn sampleFiltered(self: *const Rdp, tile: Tile, s: TexPos, t: TexPos, filt: u2) ?Rgb {
+    const ss = shiftPos(s, tile.shift_s);
+    const tt = shiftPos(t, tile.shift_t);
+    const c00 = gameTexel(self, tile, ss.i, tt.i) orelse return null;
+    const sf: u8 = if (filt == 3) 128 else ss.f;
+    const tf: u8 = if (filt == 3) 128 else tt.f;
+    if (sf == 0 and tf == 0) return c00;
+    const c10 = gameTexel(self, tile, ss.i + 1, tt.i) orelse c00;
+    const c01 = gameTexel(self, tile, ss.i, tt.i + 1) orelse c00;
+    const c11 = gameTexel(self, tile, ss.i + 1, tt.i + 1) orelse c10;
+    return blendRgb(blendRgb(c00, c10, sf), blendRgb(c01, c11, sf), tf);
+}
+
+fn clampChan(value: i64) u8 {
+    const whole = value >> 16;
+    if (whole <= 0) return 0;
+    if (whole > 255) return 255;
+    return @intCast(whole);
+}
+
+fn fieldOf(word: u64, hi: u6, lo: u6) u32 {
+    return @intCast((word >> lo) & ((@as(u64, 1) << @intCast(hi - lo + 1)) - 1));
+}
+
+const CycleIn = struct { a: u32, b: u32, c: u32, d: u32, aa: u32, ab: u32, ac: u32, ad: u32 };
+
+fn cycleIn(word: u64, second: bool) CycleIn {
+    if (!second) return .{
+        .a = fieldOf(word, 55, 52),
+        .c = fieldOf(word, 51, 47),
+        .b = fieldOf(word, 31, 28),
+        .d = fieldOf(word, 17, 15),
+        .aa = fieldOf(word, 46, 44),
+        .ac = fieldOf(word, 43, 41),
+        .ab = fieldOf(word, 14, 12),
+        .ad = fieldOf(word, 11, 9),
+    };
+    return .{
+        .a = fieldOf(word, 40, 37),
+        .c = fieldOf(word, 36, 32),
+        .b = fieldOf(word, 27, 24),
+        .d = fieldOf(word, 8, 6),
+        .aa = fieldOf(word, 23, 21),
+        .ac = fieldOf(word, 20, 18),
+        .ab = fieldOf(word, 5, 3),
+        .ad = fieldOf(word, 2, 0),
+    };
+}
+
+fn oneColor() Rgb {
+    return .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+}
+
+fn colorOf(self: *const Rdp, id: u32, texel: Rgb, shade: Rgb, combined: Rgb) Rgb {
+    return switch (id) {
+        0 => combined,
+        1, 2 => texel,
+        3 => .{ .r = self.prim_r, .g = self.prim_g, .b = self.prim_b, .a = self.prim_a },
+        4 => shade,
+        5 => .{ .r = self.env_r, .g = self.env_g, .b = self.env_b, .a = self.env_a },
+        6 => oneColor(),
+        else => .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+}
+
+fn mixCh(a: i32, b: i32, c: i32, d: i32) u8 {
+    var value = @divTrunc((a - b) * c, 256) + d;
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    return @intCast(value);
+}
+
+fn scale(mux: u32, ch: u8) i32 {
+    if (mux == 6) return 256;
+    return ch;
+}
+
+/// Multiplier for one combiner channel. Sources 7 and above are a single alpha, shared by red, green, and blue. Shade alpha is 11, so a lit logo stays the texel instead of turning black.
+fn factor(self: *const Rdp, mux: u32, channel: u8, texel: Rgb, shade: Rgb, combined: Rgb) i32 {
+    if (mux == 6) return 256;
+    if (mux >= 16) return 0;
+    if (mux >= 7) {
+        const alpha: u8 = switch (mux) {
+            7 => combined.a,
+            8, 9 => texel.a,
+            10 => self.prim_a,
+            11 => shade.a,
+            12 => self.env_a,
+            14 => self.prim_lod,
+            else => 0,
+        };
+        return alpha;
+    }
+    return channel;
+}
+
+fn evalCycle(self: *const Rdp, second: bool, texel: Rgb, shade: Rgb, combined: Rgb) Rgb {
+    const inn = cycleIn(self.combine, second);
+    const a = colorOf(self, if (inn.a >= 8) 31 else inn.a, texel, shade, combined);
+    const b = colorOf(self, if (inn.b >= 8) 31 else inn.b, texel, shade, combined);
+    const c = colorOf(self, inn.c, texel, shade, combined);
+    const d = colorOf(self, inn.d, texel, shade, combined);
+    const aa = colorOf(self, inn.aa, texel, shade, combined);
+    const ab = colorOf(self, inn.ab, texel, shade, combined);
+    const ac = colorOf(self, inn.ac, texel, shade, combined);
+    const ad = colorOf(self, inn.ad, texel, shade, combined);
+    return .{
+        .r = mixCh(a.r, b.r, factor(self, inn.c, c.r, texel, shade, combined), d.r),
+        .g = mixCh(a.g, b.g, factor(self, inn.c, c.g, texel, shade, combined), d.g),
+        .b = mixCh(a.b, b.b, factor(self, inn.c, c.b, texel, shade, combined), d.b),
+        .a = mixCh(aa.a, ab.a, scale(inn.ac, ac.a), ad.a),
+    };
+}
+
+fn mixedColor(self: *const Rdp, texel: Rgb, shade: Rgb) Rgb {
+    const two = @as(u2, @truncate(self.modes >> 52)) == 1;
+    var combined = Rgb{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    if (two) combined = evalCycle(self, false, texel, shade, combined);
+    return evalCycle(self, true, texel, shade, combined);
+}
+
+fn modulate(texel: Rgb, shade: Rgb) Rgb {
+    return .{
+        .r = @intCast((@as(u16, texel.r) * shade.r) >> 8),
+        .g = @intCast((@as(u16, texel.g) * shade.g) >> 8),
+        .b = @intCast((@as(u16, texel.b) * shade.b) >> 8),
+        .a = if (texel.a != 0 and shade.a != 0) 255 else 0,
+    };
+}
+
+fn zRead(self: *const Rdp, x: i32, y: i32, rdram: []const u8) ?u16 {
+    const at = imageByte(self.z_addr, self.z_width, x, y, 2, rdram.len) orelse return null;
+    return std.mem.readInt(u16, rdram[at..][0..2], .big);
+}
+
+fn zWrite(self: *const Rdp, x: i32, y: i32, depth: u16, rdram: []u8) void {
+    const at = imageByte(self.z_addr, self.z_width, x, y, 2, rdram.len) orelse return;
+    std.mem.writeInt(u16, rdram[at..][0..2], depth, .big);
+}
+
+fn lane16(word: u64, shift: u6) i32 {
+    const raw: u16 = @truncate(word >> shift);
+    if (raw & 0x8000 != 0) return @as(i32, raw) - 0x10000;
+    return raw;
+}
+
+fn primRgb(self: *const Rdp) Rgb {
+    if (!self.prim_set) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    return .{ .r = self.prim_r, .g = self.prim_g, .b = self.prim_b, .a = 255 };
+}
+
+fn shiftTexel(coord: i32, shift: u4) i32 {
+    if (shift == 0) return coord;
+    if (shift < 11) return coord >> @intCast(shift);
+    return coord << @intCast(@as(u5, 16) - shift);
+}
+
+fn gameCoord(coord: i32, mask: u4, mirror: bool, clamp_edge: bool, lo: u12, hi: u12) ?i32 {
+    // Clamp is the tile edge. A mask without clamp wraps, so a coordinate past the face must not come back as the mouth.
+    if (clamp_edge) return clamped(coord, lo, hi, true);
+    if (mask != 0) {
+        const size: i32 = @as(i32, 1) << @intCast(mask);
+        if (!mirror) return @mod(coord, size);
+        const period = size * 2;
+        const wrapped = @mod(coord, period);
+        if (wrapped >= size) return period - 1 - wrapped;
+        return wrapped;
+    }
+    const start: i32 = @intCast(lo >> 2);
+    const end: i32 = @intCast(hi >> 2);
+    if (coord < 0) return start;
+    if (end > start and coord > end) return end;
+    return coord;
+}
+
+fn gameTexel(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
+    const tt = gameCoord(t, tile.mask_t, tile.mirror_t, tile.clamp_t, tile.tl, tile.th) orelse return null;
+    const raw_s = gameCoord(s, tile.mask_s, tile.mirror_s, tile.clamp_s, tile.sl, tile.sh) orelse return null;
+    const ss = raw_s;
+    if (tile.format == 0 and tile.size == 2) {
+        const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
+        return .{
+            .r = expand5(@truncate(pix >> 11)),
+            .g = expand5(@truncate(pix >> 6)),
+            .b = expand5(@truncate(pix >> 1)),
+            .a = if (pix & 1 == 0) 0 else 255,
+        };
+    }
+    if (tile.format == 2 and tile.size == 1) {
+        const at = byteAt(tile, ss, tt) orelse return null;
+        const index: u32 = self.tmem[at];
+        if (index >= self.tlut_len) return null;
+        const off = 2048 + index * 2;
+        if (off + 2 > self.tmem.len) return null;
+        const pix = std.mem.readInt(u16, self.tmem[off..][0..2], .big);
+        return .{
+            .r = expand5(@truncate(pix >> 11)),
+            .g = expand5(@truncate(pix >> 6)),
+            .b = expand5(@truncate(pix >> 1)),
+            .a = if (pix & 1 == 0) 0 else 255,
+        };
+    }
+    return taken(self, tile, ss, tt);
+}
+
 fn paintTriangle(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
+    // Depth triangles, and a shaded texture with no depth. The file-select hand is
+    // G_RM_AA_TEX_EDGE: textured, shaded, and not in the Z buffer.
+    if (op & 1 != 0 or (op & 6) == 6) {
+        paintGame(self, op, words, rdram);
+        return;
+    }
+    if (op & 4 != 0) return paintShade(self, words, rdram);
     const cycle: u2 = @truncate(self.modes >> 52);
     if (cycle != 0 or op & 2 == 0 or op & 1 != 0) return;
-    if (!self.color_set or self.color_format != 0 or self.color_size != 2) return error.Refused;
+    if (!self.color_set) return;
+    if (self.color_format != 0 or self.color_size != 2) return error.Refused;
+    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1 or (self.modes & 1) == 1) return error.Refused;
     const header = words[0];
     const tile = self.tiles[@as(u3, @truncate(header >> 48))];
     if (!plain(tile)) return error.Refused;
-    const tex_at: usize = 4 + if (op & 4 != 0) @as(usize, 8) else 0;
+    const tex_at: usize = 4;
     if (words.len < tex_at + 6) return error.Short;
     const yh = fixed14(header, 32);
     const ym = fixed14(header, 16);
@@ -375,9 +1343,17 @@ fn fixed16(word: u64, high: bool) i32 {
 
 fn paint(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const kind: u2 = @truncate(self.modes >> 52);
-    if (kind == 0 or kind == 1) return;
+    if (kind == 1) {
+        if (op == 0x36 and (self.modes & (1 << 6)) != 0) return primitive(self, words[0], rdram);
+        return;
+    }
     if (!self.color_set) return;
     if (kind == 3) return fill(self, words[0], rdram);
+    if (kind == 0) {
+        if (op == 0x24 or op == 0x25) return copy(self, op, words, rdram);
+        if (op != 0x36) return;
+        return primitive(self, words[0], rdram);
+    }
     if (op == 0x36) return error.Refused;
     return copy(self, op, words, rdram);
 }
@@ -408,31 +1384,111 @@ fn fill(self: *Rdp, word: u64, rdram: []u8) Error!void {
     }
 }
 
-fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
-    if (words.len < 2) return error.Short;
+const combine_env: u64 = 0xFCFFFFFF_FFFEFB7D;
+const combine_mod: u64 = 0xFC41C683_FF8FFFFF;
+
+fn rectRgb(self: *const Rdp) Error!?[3]u8 {
+    if (self.combine_set) {
+        if (self.combine != combine_env or !self.env_set) return error.Refused;
+        return .{ self.env_r, self.env_g, self.env_b };
+    }
+    if (!self.prim_set) return null;
+    return .{ self.prim_r, self.prim_g, self.prim_b };
+}
+
+fn primitive(self: *Rdp, word: u64, rdram: []u8) Error!void {
     if (self.color_format != 0 or self.color_size != 2) return error.Refused;
-    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1 or (self.modes & 1) == 1) return error.Refused;
-    const tile = self.tiles[@as(u3, @truncate(words[0] >> 24))];
-    if (!plain(tile)) return error.Refused;
-    const second = words[1];
-    const s_raw: u16 = @truncate(second >> 48);
-    const t_raw: u16 = @truncate(second >> 32);
-    const dsdx: u16 = @truncate(second >> 16);
-    const dtdy: u16 = @truncate(second);
-    if (dsdx != 0x1000 or dtdy != 0x0400) return error.Refused;
-    if ((s_raw & 0x801F) != 0 or (t_raw & 0x801F) != 0) return error.Refused;
-    const s0: i32 = @intCast((s_raw >> 5) & 0x3FF);
-    const t0: i32 = @intCast((t_raw >> 5) & 0x3FF);
-    const flip = op == 0x25;
-    const bounds = covered(words[0]) orelse return;
+    const rgb = try rectRgb(self) orelse return;
+    const flat = pack555(rgb[0], rgb[1], rgb[2]);
+    const blend = (self.modes & (1 << 6)) != 0;
+    const bounds = covered(word) orelse return;
     if (!try fits(self, bounds, 2, rdram.len)) return error.Refused;
     var y = bounds.uly;
     while (y <= bounds.lry) : (y += 1) {
         var x = bounds.ulx;
         while (x <= bounds.lrx) : (x += 1) {
             if (!inside(self, x, y)) continue;
-            const texel = sample(&self.tmem, tile, texelS(flip, s0, x, y, bounds), texelT(flip, t0, x, y, bounds)) orelse return error.Refused;
-            _ = texel;
+            if (!nearer(self, x, y, rdram)) continue;
+            const at = dest(self, x, y, 2, rdram.len).?;
+            const color = if (blend)
+                halfBlend(rgb[0], rgb[1], rgb[2], std.mem.readInt(u16, rdram[at..][0..2], .big))
+            else
+                flat;
+            std.mem.writeInt(u16, rdram[at..][0..2], color, .big);
+        }
+    }
+}
+
+fn nearer(self: *Rdp, x: i32, y: i32, rdram: []u8) bool {
+    if ((self.modes & (1 << 4)) == 0) return true;
+    if (!self.z_set or self.z_size != 2) return false;
+    const at = imageByte(self.z_addr, self.z_width, x, y, 2, rdram.len) orelse return false;
+    const old = std.mem.readInt(u16, rdram[at..][0..2], .big);
+    if (self.prim_z >= old) return false;
+    if ((self.modes & (1 << 5)) != 0) std.mem.writeInt(u16, rdram[at..][0..2], self.prim_z, .big);
+    return true;
+}
+
+fn imageByte(addr: u32, width: u32, x: i32, y: i32, bpp: u32, len: usize) ?usize {
+    if (x < 0 or y < 0) return null;
+    const at = @as(u64, addr) + (@as(u64, @intCast(y)) * width + @as(u64, @intCast(x))) * bpp;
+    if (at + bpp > len) return null;
+    return @intCast(at);
+}
+
+fn pack555(r: u8, g: u8, b: u8) u16 {
+    return (@as(u16, r >> 3) << 11) | (@as(u16, g >> 3) << 6) | (@as(u16, b >> 3) << 1);
+}
+
+fn halfBlend(r: u8, g: u8, b: u8, pixel: u16) u16 {
+    return pack555(
+        half(r, expand5(@truncate(pixel >> 11))),
+        half(g, expand5(@truncate(pixel >> 6))),
+        half(b, expand5(@truncate(pixel >> 1))),
+    );
+}
+
+fn half(left: u8, right: u8) u8 {
+    return @intCast((@as(u16, left) + right) >> 1);
+}
+
+fn expand5(value: u5) u8 {
+    return (@as(u8, value) << 3) | (@as(u8, value) >> 2);
+}
+
+const Rgb = struct { r: u8, g: u8, b: u8, a: u8 };
+
+fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
+    if (words.len < 2) return error.Short;
+    if (self.color_format != 0) return error.Refused;
+    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1) return error.Refused;
+    const tile = self.tiles[@as(u3, @truncate(words[0] >> 24))];
+    if (!acceptedRect(tile)) return maskedRect(self, op, words, rdram);
+    if (self.color_size != 2 and self.color_size != 3) return error.Refused;
+    if (self.color_size == 3 and @as(u2, @truncate(self.modes >> 52)) != 0) return error.Refused;
+    const wide = self.color_size == 3;
+    const second = words[1];
+    const s_raw: u16 = @truncate(second >> 48);
+    const t_raw: u16 = @truncate(second >> 32);
+    const dsdx: u16 = @truncate(second >> 16);
+    const dtdy: u16 = @truncate(second);
+    const s_step: i32 = if (dsdx == 0x1000) 1 else if (dsdx == 0x2000 and self.color_size == 2 and tile.format == 0) 2 else return error.Refused;
+    if (dtdy != 0x0400) return error.Refused;
+    if ((s_raw & 0x801F) != 0 or (t_raw & 0x801F) != 0) return error.Refused;
+    const s0: i32 = @intCast((s_raw >> 5) & 0x3FF);
+    const t0: i32 = @intCast((t_raw >> 5) & 0x3FF);
+    const flip = op == 0x25;
+    const bounds = covered(words[0]) orelse return;
+    const bpp: u32 = if (wide) 4 else 2;
+    const has_alpha = tile.format != 4;
+    if (!try fits(self, bounds, bpp, rdram.len)) return error.Refused;
+    var y = bounds.uly;
+    while (y <= bounds.lry) : (y += 1) {
+        var x = bounds.ulx;
+        while (x <= bounds.lrx) : (x += 1) {
+            if (!inside(self, x, y)) continue;
+            const texel = taken(self, tile, texelS(flip, s0, x, y, bounds, s_step), texelT(flip, t0, x, y, bounds)) orelse return error.Refused;
+            if (rejectsClear(self.modes, texel.a, has_alpha)) continue;
         }
     }
     y = bounds.uly;
@@ -440,15 +1496,163 @@ fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
         var x = bounds.ulx;
         while (x <= bounds.lrx) : (x += 1) {
             if (!inside(self, x, y)) continue;
-            const at = dest(self, x, y, 2, rdram.len).?;
-            const texel = sample(&self.tmem, tile, texelS(flip, s0, x, y, bounds), texelT(flip, t0, x, y, bounds)).?;
-            std.mem.writeInt(u16, rdram[at..][0..2], texel, .big);
+            var texel = taken(self, tile, texelS(flip, s0, x, y, bounds, s_step), texelT(flip, t0, x, y, bounds)) orelse return error.Refused;
+            if (rejectsClear(self.modes, texel.a, has_alpha)) continue;
+            if (self.combine_set and self.combine == combine_mod and self.prim_set) {
+                texel.r = @intCast((@as(u16, texel.r) * self.prim_r) >> 8);
+                texel.g = @intCast((@as(u16, texel.g) * self.prim_g) >> 8);
+                texel.b = @intCast((@as(u16, texel.b) * self.prim_b) >> 8);
+            }
+            const at = dest(self, x, y, bpp, rdram.len).?;
+            writeRgb(self.modes, texel, rdram, at, wide);
         }
     }
 }
 
-fn texelS(flip: bool, s0: i32, x: i32, y: i32, bounds: Bounds) i32 {
-    return s0 + if (flip) (y - bounds.uly) else (x - bounds.ulx);
+/// A tile with a mask, mirror, or shift. s and t are s10.5. The steps are s5.10, the same units `rdp_texrect` divides by 1024.
+fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
+    if (self.color_size != 2 and self.color_size != 3) return error.Refused;
+    if (self.color_size == 3 and @as(u2, @truncate(self.modes >> 52)) != 0) return error.Refused;
+    const tile = self.tiles[@as(u3, @truncate(words[0] >> 24))];
+    if (tile.format == 1) return error.Refused;
+    const second = words[1];
+    const s_raw = sext16(@truncate(second >> 48));
+    const t_raw = sext16(@truncate(second >> 32));
+    const dsdx = sext16(@truncate(second >> 16));
+    const dtdy = sext16(@truncate(second));
+    const flip = op == 0x25;
+    const bounds = covered(words[0]) orelse return;
+    const has_alpha = tile.format != 4;
+    const wide = self.color_size == 3;
+    const bpp: u32 = if (wide) 4 else 2;
+    if (!try fits(self, bounds, bpp, rdram.len)) return error.Refused;
+    var y = bounds.uly;
+    while (y <= bounds.lry) : (y += 1) {
+        var x = bounds.ulx;
+        while (x <= bounds.lrx) : (x += 1) {
+            if (!inside(self, x, y)) continue;
+            const across: i32 = if (flip) y - bounds.uly else x - bounds.ulx;
+            const down: i32 = if (flip) x - bounds.ulx else y - bounds.uly;
+            // Copy mode counts dsdx in groups of four 16-bit texels, so 0x1000 is one texel.
+            const s_pix = if (@as(u2, @truncate(self.modes >> 52)) == 2) dsdx >> 2 else dsdx;
+            const s_coord = shiftTexel(((s_raw << 5) + across * s_pix) >> 10, tile.shift_s);
+            const t_coord = shiftTexel(((t_raw << 5) + down * dtdy) >> 10, tile.shift_t);
+            const texel = gameTexel(self, tile, s_coord, t_coord) orelse continue;
+            if (rejectsClear(self.modes, texel.a, has_alpha)) continue;
+            const at = dest(self, x, y, bpp, rdram.len) orelse continue;
+            writeRgb(self.modes, texel, rdram, at, wide);
+        }
+    }
+}
+
+fn sext16(value: u16) i32 {
+    if (value & 0x8000 != 0) return @as(i32, value) - 0x10000;
+    return value;
+}
+
+fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
+    const ss = clamped(s, tile.sl, tile.sh, tile.clamp_s) orelse return null;
+    const tt = clamped(t, tile.tl, tile.th, tile.clamp_t) orelse return null;
+    if (tile.format == 0 and tile.size == 2) {
+        const pix = sample(&self.tmem, tile, ss, tt) orelse return null;
+        return .{
+            .r = expand5(@truncate(pix >> 11)),
+            .g = expand5(@truncate(pix >> 6)),
+            .b = expand5(@truncate(pix >> 1)),
+            .a = if (pix & 1 == 0) 0 else 255,
+        };
+    }
+    if (tile.format == 4 and tile.size == 1) {
+        const at = byteAt(tile, ss, tt) orelse return null;
+        const value = self.tmem[at];
+        return .{ .r = value, .g = value, .b = value, .a = 0 };
+    }
+    if (tile.format == 4 and tile.size == 0) {
+        if (ss < 0) return null;
+        const at = byteAt(tile, @divFloor(ss, 2), tt) orelse return null;
+        const byte = self.tmem[at];
+        const nib: u8 = if (@mod(ss, 2) == 0) byte >> 4 else byte & 0xF;
+        const value = nib << 4 | nib;
+        return .{ .r = value, .g = value, .b = value, .a = 0 };
+    }
+    if (tile.format == 1) return null;
+    if (tile.format == 0 and tile.size == 3) {
+        if (ss < 0 or tt < 0) return null;
+        if (tt > 0 and tile.line == 0) return null;
+        const at = @as(u64, tile.address) * 8 + @as(u64, @intCast(tt)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(ss)) * 4;
+        if (at + 4 > self.tmem.len) return null;
+        const start: usize = @intCast(at);
+        return .{
+            .r = self.tmem[start],
+            .g = self.tmem[start + 1],
+            .b = self.tmem[start + 2],
+            .a = self.tmem[start + 3],
+        };
+    }
+    if (tile.format == 3 and tile.size == 2) {
+        const pix = sample(&self.tmem, tile, ss, tt) orelse return null;
+        const intensity: u8 = @truncate(pix >> 8);
+        return .{ .r = intensity, .g = intensity, .b = intensity, .a = @truncate(pix) };
+    }
+    if (tile.format == 3 and tile.size == 1) {
+        const at = byteAt(tile, ss, tt) orelse return null;
+        const byte = self.tmem[at];
+        const hi: u8 = byte >> 4;
+        const lo: u8 = byte & 0xF;
+        const intensity = hi * 0x11;
+        return .{ .r = intensity, .g = intensity, .b = intensity, .a = lo * 0x11 };
+    }
+    if (tile.format == 3 and tile.size == 0) {
+        if (ss < 0) return null;
+        const at = byteAt(tile, @divFloor(ss, 2), tt) orelse return null;
+        const byte = self.tmem[at];
+        const nib: u8 = if (@mod(ss, 2) == 0) byte >> 4 else byte & 0xF;
+        const level: u8 = nib >> 1;
+        const intensity = (level << 5) | (level << 2) | (level >> 1);
+        return .{ .r = intensity, .g = intensity, .b = intensity, .a = if (nib & 1 == 0) 0 else 255 };
+    }
+    if (tile.format == 2 and tile.size == 0) {
+        if (ss < 0) return null;
+        const at = byteAt(tile, @divFloor(ss, 2), tt) orelse return null;
+        const byte = self.tmem[at];
+        const nib: u32 = if (@mod(ss, 2) == 0) byte >> 4 else byte & 0xF;
+        const index = @as(u32, tile.palette) * 16 + nib;
+        if (index >= self.tlut_len) return null;
+        const off = 2048 + index * 2;
+        if (off + 2 > self.tmem.len) return null;
+        const pix = std.mem.readInt(u16, self.tmem[off..][0..2], .big);
+        return .{
+            .r = expand5(@truncate(pix >> 11)),
+            .g = expand5(@truncate(pix >> 6)),
+            .b = expand5(@truncate(pix >> 1)),
+            .a = if (pix & 1 == 0) 0 else 255,
+        };
+    }
+    return null;
+}
+
+fn byteAt(tile: Tile, s: i32, t: i32) ?usize {
+    if (s < 0 or t < 0) return null;
+    if (t > 0 and tile.line == 0) return null;
+    const at = @as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s));
+    if (at + 1 > 4096) return null;
+    return @intCast(at);
+}
+
+fn acceptedRect(tile: Tile) bool {
+    if (tile.shift_s != 0 or tile.shift_t != 0 or tile.mirror_s or tile.mirror_t or tile.mask_s != 0 or tile.mask_t != 0) return false;
+    if (tile.format == 0 and tile.size == 2 and tile.palette == 0) return true;
+    if (tile.clamp_s or tile.clamp_t or tile.palette != 0 and tile.format != 2) return false;
+    if (tile.format == 4 and (tile.size == 0 or tile.size == 1) and tile.palette == 0) return true;
+    if (tile.format == 2 and tile.size == 0) return true;
+    if (tile.format == 3 and tile.size <= 2 and tile.palette == 0) return true;
+    if (tile.format == 0 and tile.size == 3 and tile.palette == 0) return true;
+    return false;
+}
+
+fn texelS(flip: bool, s0: i32, x: i32, y: i32, bounds: Bounds, step: i32) i32 {
+    const delta = if (flip) y - bounds.uly else x - bounds.ulx;
+    return s0 + delta * step;
 }
 
 fn texelT(flip: bool, t0: i32, x: i32, y: i32, bounds: Bounds) i32 {
@@ -467,30 +1671,99 @@ fn fits(self: *const Rdp, bounds: Bounds, bpp: u32, len: usize) Error!bool {
     return true;
 }
 
+/// A line size of 0 keeps the bytes packed. A non-zero line jumps to that stride when `dxt` crosses a row.
+fn advanceBlock(ptr: *u64, row: *u64, frac: *u32, stride: u64, dxt: u32) void {
+    frac.* += dxt;
+    if (frac.* < 0x800 or stride == 0) {
+        ptr.* += 8;
+        while (frac.* >= 0x800) : (frac.* -= 0x800) {}
+        return;
+    }
+    while (frac.* >= 0x800) : (frac.* -= 0x800) row.* += stride;
+    ptr.* = row.*;
+}
+
 fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const tile = self.tiles[@as(u3, @truncate(word >> 24))];
-    if (!self.tex_set or self.tex_format != 0 or self.tex_size != 2 or !plain(tile)) return error.Refused;
+    if (!self.tex_set or tile.format != self.tex_format or tile.size != self.tex_size) return error.Refused;
+    const bpp = texelBytes(self.tex_format, self.tex_size) orelse return error.Refused;
     const uls: u32 = corner(word, 44);
     const ult: u32 = corner(word, 32);
     const lrs: u32 = corner(word, 12);
     const dxt: u32 = corner(word, 0);
-    if (dxt != 0 or lrs < uls) return error.Refused;
+    if (lrs < uls) return error.Refused;
     const count = lrs - uls + 1;
     if (count > 2048) return error.Refused;
-    const start = @as(u64, self.tex_addr) + (@as(u64, ult) * self.tex_width + uls) * 2;
-    const nbytes = @as(u64, count) * 2;
+    const start = @as(u64, self.tex_addr) + (@as(u64, ult) * self.tex_width + uls) * bpp;
+    const nbytes = @as(u64, count) * bpp;
     if (start + nbytes > rdram.len) return error.Refused;
     const origin = @as(u64, tile.address) * 8;
-    if (origin + nbytes > self.tmem.len) return error.Refused;
+    if (dxt == 0) {
+        if (origin + nbytes > self.tmem.len) return error.Refused;
+        if (origin == 2048 and bpp == 2) self.tlut_len = count;
+        const from: usize = @intCast(start);
+        const to: usize = @intCast(origin);
+        const len: usize = @intCast(nbytes);
+        @memcpy(self.tmem[to..][0..len], rdram[from..][0..len]);
+        self.tiles[@as(u3, @truncate(word >> 24))].block = false;
+        return;
+    }
+    if (nbytes % 8 != 0) return error.Refused;
+    const stride = @as(u64, tile.line) * 8;
+    var row = origin;
+    var ptr = origin;
+    var frac: u32 = 0;
+    var done: u64 = 0;
+    while (done < nbytes) : (done += 8) {
+        if (ptr + 8 > self.tmem.len) return error.Refused;
+        advanceBlock(&ptr, &row, &frac, stride, dxt);
+    }
+    row = origin;
+    ptr = origin;
+    frac = 0;
+    done = 0;
+    var src: usize = @intCast(start);
+    while (done < nbytes) : (done += 8) {
+        @memcpy(self.tmem[@intCast(ptr)..][0..8], rdram[src..][0..8]);
+        src += 8;
+        advanceBlock(&ptr, &row, &frac, stride, dxt);
+    }
+    self.tiles[@as(u3, @truncate(word >> 24))].block = true;
+}
+
+fn loadTlut(self: *Rdp, word: u64, rdram: []const u8) Error!void {
+    if (!self.tex_set or self.tex_format != 0 or self.tex_size != 2) return error.Refused;
+    const sl: u32 = corner(word, 44) >> 2;
+    const sh: u32 = corner(word, 12) >> 2;
+    if (sh < sl) return error.Refused;
+    const count = sh - sl + 1;
+    if (count == 0 or count > 256) return error.Refused;
+    const start = @as(u64, self.tex_addr) + @as(u64, sl) * 2;
+    const nbytes = @as(u64, count) * 2;
+    if (start + nbytes > rdram.len or 2048 + nbytes > self.tmem.len) return error.Refused;
     const from: usize = @intCast(start);
-    const to: usize = @intCast(origin);
     const len: usize = @intCast(nbytes);
-    @memcpy(self.tmem[to..][0..len], rdram[from..][0..len]);
+    @memcpy(self.tmem[2048..][0..len], rdram[from..][0..len]);
+    self.tlut_len = count;
+}
+
+fn texelBytes(format: u3, size: u2) ?u32 {
+    if (format == 0 and size == 2) return 2;
+    if (format == 0 and size == 3) return 4;
+    if (format == 2 and size == 2) return 2;
+    if (format == 2 and size == 1) return 1;
+    if (format == 3 and size == 2) return 2;
+    if ((format == 3 or format == 4) and size == 1) return 1;
+    return null;
 }
 
 fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
-    const tile = self.tiles[@as(u3, @truncate(word >> 24))];
-    if (!self.tex_set or self.tex_format != 0 or self.tex_size != 2 or !plain(tile)) return error.Refused;
+    const index: u3 = @truncate(word >> 24);
+    self.tiles[index].block = false;
+    const tile = self.tiles[index];
+    // Mask, clamp, and shift describe sampling. They do not change the bytes copied into texture memory.
+    if (!self.tex_set or tile.format != self.tex_format or tile.size != self.tex_size) return error.Refused;
+    const bpp = texelBytes(self.tex_format, self.tex_size) orelse return error.Refused;
     const uls = corner(word, 44);
     const ult = corner(word, 32);
     const lrs = corner(word, 12);
@@ -504,29 +1777,37 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const row_texels: u32 = @intCast(sh - sl + 1);
     const rows: u32 = @intCast(th - tl + 1);
     if (rows > 2048 or row_texels > 2048) return error.Refused;
-    if (rows > 1 and (tile.line == 0 or @as(u32, tile.line) * 8 < row_texels * 2)) return error.Refused;
+    if (rows > 1 and (tile.line == 0 or @as(u32, tile.line) * 8 < row_texels * bpp)) return error.Refused;
     var t = tl;
     while (t <= th) : (t += 1) {
         var s = sl;
         while (s <= sh) : (s += 1) {
-            const src = imageAt(self.tex_addr, self.tex_width, s, t);
-            const dst = tileAt(tile, s - sl, t - tl);
-            if (src + 2 > rdram.len or dst + 2 > self.tmem.len) return error.Refused;
+            const src = imageBytes(self.tex_addr, self.tex_width, s, t, bpp);
+            const dst = tileBytes(tile, s - sl, t - tl, bpp);
+            if (src + bpp > rdram.len or dst + bpp > self.tmem.len) return error.Refused;
         }
     }
     t = tl;
     while (t <= th) : (t += 1) {
         var s = sl;
         while (s <= sh) : (s += 1) {
-            const src: usize = @intCast(imageAt(self.tex_addr, self.tex_width, s, t));
-            const dst: usize = @intCast(tileAt(tile, s - sl, t - tl));
-            @memcpy(self.tmem[dst..][0..2], rdram[src..][0..2]);
+            const src: usize = @intCast(imageBytes(self.tex_addr, self.tex_width, s, t, bpp));
+            const dst: usize = @intCast(tileBytes(tile, s - sl, t - tl, bpp));
+            @memcpy(self.tmem[dst..][0..bpp], rdram[src..][0..bpp]);
         }
     }
 }
 
 fn imageAt(addr: u32, width: u32, s: i32, t: i32) u64 {
-    return @as(u64, addr) + (@as(u64, @intCast(t)) * width + @as(u64, @intCast(s))) * 2;
+    return imageBytes(addr, width, s, t, 2);
+}
+
+fn imageBytes(addr: u32, width: u32, s: i32, t: i32, bpp: u32) u64 {
+    return @as(u64, addr) + (@as(u64, @intCast(t)) * width + @as(u64, @intCast(s))) * bpp;
+}
+
+fn tileBytes(tile: Tile, s: i32, t: i32, bpp: u32) u64 {
+    return @as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s)) * bpp;
 }
 
 fn tileAt(tile: Tile, s: i32, t: i32) u64 {
@@ -534,15 +1815,38 @@ fn tileAt(tile: Tile, s: i32, t: i32) u64 {
 }
 
 fn plain(tile: Tile) bool {
-    return tile.format == 0 and tile.size == 2 and tile.palette == 0 and
-        !tile.clamp_s and !tile.clamp_t and !tile.mirror_s and !tile.mirror_t and
-        tile.mask_s == 0 and tile.mask_t == 0 and tile.shift_s == 0 and tile.shift_t == 0;
+    return rectTile(tile) and !tile.clamp_s and !tile.clamp_t;
 }
 
-fn sample(tmem: *const [4096]u8, tile: Tile, s: i32, t: i32) ?u16 {
+fn rectTile(tile: Tile) bool {
+    return tile.format == 0 and tile.size == 2 and tile.palette == 0 and
+        !tile.mirror_s and !tile.mirror_t and tile.mask_s == 0 and tile.mask_t == 0 and
+        tile.shift_s == 0 and tile.shift_t == 0;
+}
+
+fn clamped(coord: i32, lo: u12, hi: u12, clamp: bool) ?i32 {
+    if (!clamp) return if (coord < 0) null else coord;
+    const start: i32 = @intCast(lo >> 2);
+    const end: i32 = @intCast(hi >> 2);
+    if (end < start) return null;
+    if (coord < start) return start;
+    if (coord > end) return end;
+    return coord;
+}
+
+fn fetch16(tmem: *const [4096]u8, tile: Tile, s: i32, t: i32) ?u16 {
     if (s < 0 or t < 0) return null;
     if (t > 0 and tile.line == 0) return null;
     const at = tileAt(tile, s, t);
+    if (at + 2 > tmem.len) return null;
+    return std.mem.readInt(u16, tmem[@intCast(at)..][0..2], .big);
+}
+
+fn sample(tmem: *const [4096]u8, tile: Tile, s: i32, t: i32) ?u16 {
+    const ss = clamped(s, tile.sl, tile.sh, tile.clamp_s) orelse return null;
+    const tt = clamped(t, tile.tl, tile.th, tile.clamp_t) orelse return null;
+    if (tt > 0 and tile.line == 0) return null;
+    const at = tileAt(tile, ss, tt);
     if (at + 2 > tmem.len) return null;
     const start: usize = @intCast(at);
     return std.mem.readInt(u16, tmem[start..][0..2], .big);
@@ -654,6 +1958,18 @@ test "a short command and an out-of-range list add nothing" {
     try std.testing.expectError(error.Range, far.rdp.writeReg(0x04, 0x400008, far.rdram, &far.rsp.dmem, &far.mi));
     try std.testing.expectEqual(@as(usize, 0), far.rdp.commands.items.len);
 
+    var behind = try fresh();
+    defer behind.deinit();
+    try behind.rdp.writeReg(0x00, 0, behind.rdram, &behind.rsp.dmem, &behind.mi);
+    try behind.rdp.writeReg(0x04, 0, behind.rdram, &behind.rsp.dmem, &behind.mi);
+    behind.rdp.current = 0x100;
+    try behind.rdp.writeReg(0x04, 0x40, behind.rdram, &behind.rsp.dmem, &behind.mi);
+    try std.testing.expectEqual(@as(u32, 0x40), behind.rdp.end);
+    try std.testing.expectEqual(@as(u32, 0x100), behind.rdp.current);
+    try std.testing.expectEqual(@as(usize, 0), behind.rdp.commands.items.len);
+    try std.testing.expect(behind.write(.physical, port_base + 0x04, .word, 0x20) == null);
+    try std.testing.expect(!behind.cpu.stopped);
+
     var stopped = try fresh();
     defer stopped.deinit();
     putWord(stopped.rdram[0..8], 0x0800000000000000);
@@ -692,7 +2008,7 @@ test "data memory, freeze, and the display interrupt" {
 test "a triangle is traced and the main processor sees the port" {
     var m = try fresh();
     defer m.deinit();
-    var word: [32]u8 = .{0} ** 32;
+    var word: [32]u8 = @splat(0);
     putWord(word[0..8], 0x0800000000000000);
     @memcpy(m.rdram[0x40..0x60], &word);
     m.rdram[0x80] = 0x11;
@@ -732,6 +2048,15 @@ test "a triangle is traced and the main processor sees the port" {
     try std.testing.expectEqual(@as(u32, 2), through.rsp.run(through.rdram, &through.mi, 2));
     try std.testing.expectEqual(@as(u6, 0x29), through.rdp.commands.items[0].op);
     try std.testing.expect(!through.rsp.stopped);
+    // The interrupt waits for the task-done break. Raising it on the command retires the display task early, and the game then waits forever.
+    try std.testing.expect(through.rdp.dp_late);
+    try std.testing.expect(through.mi.pending & mi_mod.Mi.dp_bit == 0);
+    through.rsp.signals = 4;
+    through.rsp.pc = 0;
+    std.mem.writeInt(u32, through.rsp.imem[0..4], 0x0000000D, .big);
+    try std.testing.expectEqual(@as(u32, 1), through.rsp.run(through.rdram, &through.mi, 1));
+    try std.testing.expect(!through.rdp.dp_late);
+    try std.testing.expect(through.mi.pending & mi_mod.Mi.dp_bit != 0);
 }
 
 fn runList(m: *machine_mod.Machine, at: u32, words: []const u64) !void {
@@ -945,7 +2270,7 @@ test "a copy rectangle is presented" {
 test "a refused rectangle writes nothing and stops" {
     var kept = try fresh();
     defer kept.deinit();
-    var triangle = [_]u64{0} ** 9;
+    var triangle: [9]u64 = @splat(0);
     triangle[0] = 0x0800000000000000;
     triangle[4] = 0x2F30000000000000;
     triangle[5] = 0x2D0000000001C020;
@@ -1015,4 +2340,1453 @@ test "a refused rectangle writes nothing and stops" {
         0x3300000000007000,
     }));
     try std.testing.expectEqual(@as(u8, 0), overrun.rdp.tmem[4088]);
+}
+
+const one_cycle_rect = [_]u64{
+    0x2F00000000000000,
+    0x2D0000000001C004,
+    0x3F10000700001000,
+    0x3D10000300000800,
+    0x3510020000000000,
+    0x3300000000003000,
+    0x2400C00000000000,
+    0x0000000010000400,
+};
+
+test "a one-cycle texture rectangle is presented" {
+    var m = try fresh();
+    defer m.deinit();
+    const texels = [_]u16{ 0xF800, 0x07C0, 0x003E, 0xFFFF };
+    for (texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, m.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    try runList(&m, 0, &one_cycle_rect);
+    var row: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &row);
+    try expectPixel(row[0], 255, 0, 0, 0);
+    try expectPixel(row[1], 0, 255, 0, 0);
+    try expectPixel(row[2], 0, 0, 255, 0);
+    try expectPixel(row[3], 255, 255, 255, 255);
+    try expectPixel(row[4], 0, 0, 0, 0);
+
+    var again = try fresh();
+    defer again.deinit();
+    for (texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, again.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    try runList(&again, 0, &one_cycle_rect);
+    var second: [8]vi_mod.Rgba = undefined;
+    try show(&again, 0x1000, 8, 1, false, &second);
+    for (row, second) |left, right| try expectPixel(right, left.r, left.g, left.b, left.a);
+
+    var wide = try fresh();
+    defer wide.deinit();
+    for (texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, wide.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    wide.rdram[0x1000] = 0x5E;
+    var stepped = one_cycle_rect;
+    stepped[7] = 0x0000000030000400;
+    try std.testing.expectError(error.Refused, runList(&wide, 0, &stepped));
+    try std.testing.expectEqual(@as(u8, 0x5E), wide.rdram[0x1000]);
+}
+
+test "a wide perspective divide matches the full product" {
+    const numer: i64 = (@as(i64, 1) << 50) + 12345;
+    const denom: i64 = (@as(i64, 1) << 20) + 3;
+    const full: i128 = @divFloor((@as(i128, numer) << 18), denom);
+    try std.testing.expectEqual(@as(i64, @intCast(full)), divFloorShift(numer, 18, denom));
+    const trunc: i128 = @divTrunc((@as(i128, numer) << 10), denom);
+    try std.testing.expectEqual(@as(i64, @intCast(trunc)), divTruncShift(numer, 10, denom));
+    const neg: i128 = @divFloor((@as(i128, -numer) << 18), denom);
+    try std.testing.expectEqual(@as(i64, @intCast(neg)), divFloorShift(-numer, 18, denom));
+}
+
+test "stepping across a span matches the direct coefficient" {
+    const base: i64 = 1000;
+    const slope: i64 = -123456;
+    const at: i64 = 0x8000;
+    var running = along(base, slope, 3, at);
+    var x: i32 = 4;
+    while (x < 40) : (x += 1) {
+        running = satAdd(running, slope);
+        try std.testing.expectEqual(along(base, slope, x, at), running);
+    }
+}
+
+test "a clamped mask stays on the tile" {
+    const hi: u12 = 31 << 2;
+    try std.testing.expectEqual(@as(?i32, 0), gameCoord(-11, 5, false, true, 0, hi));
+    try std.testing.expectEqual(@as(?i32, 22), gameCoord(22, 5, false, true, 0, hi));
+    try std.testing.expectEqual(@as(?i32, 21), gameCoord(-11, 5, false, false, 0, hi));
+}
+
+test "clamp repeats the edge texel" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u16, m.rdram[0x800..][0..2], 0xF800, .big);
+    std.mem.writeInt(u16, m.rdram[0x802..][0..2], 0x07C0, .big);
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F10000700001000,
+        0x3D10000300000800,
+        0x3510020000000000,
+        0x3300000000001000,
+        0x3510020000000200,
+        0x3200000000004000,
+        0x2400800000000000,
+        0x0000000010000400,
+    });
+    var row: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &row);
+    try expectPixel(row[0], 255, 0, 0, 0);
+    try expectPixel(row[1], 0, 255, 0, 0);
+    try expectPixel(row[2], 0, 255, 0, 0);
+    try expectPixel(row[3], 0, 0, 0, 0);
+
+    var wrapped = try fresh();
+    defer wrapped.deinit();
+    std.mem.writeInt(u16, wrapped.rdram[0x800..][0..2], 0xF800, .big);
+    std.mem.writeInt(u16, wrapped.rdram[0x802..][0..2], 0x07C0, .big);
+    try runList(&wrapped, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F10000700001000,
+        0x3D10000300000800,
+        0x3510020000000000,
+        0x3300000000001000,
+        0x3510020000000010,
+        0x2400800000000000,
+        0x0000000004000400,
+    });
+    try show(&wrapped, 0x1000, 8, 1, false, &row);
+    try expectPixel(row[0], 255, 0, 0, 0);
+    try expectPixel(row[1], 0, 255, 0, 0);
+    try expectPixel(row[2], 255, 0, 0, 0);
+    try expectPixel(row[3], 0, 0, 0, 0);
+
+    var open = try fresh();
+    defer open.deinit();
+    const texels = [_]u16{ 0xF800, 0x07C0, 0x003E, 0xFFFF };
+    for (texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, open.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    try runList(&open, 0, &one_cycle_rect);
+    var plain_row: [8]vi_mod.Rgba = undefined;
+    try show(&open, 0x1000, 8, 1, false, &plain_row);
+    try expectPixel(plain_row[0], 255, 0, 0, 0);
+    try expectPixel(plain_row[3], 255, 255, 255, 255);
+    try expectPixel(plain_row[4], 0, 0, 0, 0);
+}
+
+const textured_triangle = [_]u64{
+    0x2F00000000000000,
+    0x2D0000000001C020,
+    0x3F10000700001000,
+    0x3D10000100000800,
+    0x3510020000000000,
+    0x3400000000004004,
+    0x0A80000000080008,
+    0x0002000000000000,
+    0x0000000000000000,
+    0x0002000000000000,
+    0x0000000000000000,
+    0x0000000000010000,
+    0x0000000000000000,
+    0x0000000000000000,
+    0x0000000000000000,
+    0x0000000000010000,
+    0,
+    0,
+};
+
+fn writeTexels(m: *machine_mod.Machine) void {
+    const texels = [_]u16{ 0xF800, 0x07C0, 0x003E, 0xFFFF };
+    for (texels, 0..) |texel, index| {
+        const row_at: usize = if (index < 2) 0 else 1;
+        const col: usize = index % 2;
+        std.mem.writeInt(u16, m.rdram[0x800 + row_at * 4 + col * 2 ..][0..2], texel, .big);
+    }
+}
+
+test "a textured triangle is presented" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x1080] = 0x5E;
+    writeTexels(&m);
+    try runList(&m, 0, &textured_triangle);
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try expectPixel(pixels[1], 0, 255, 0, 0);
+    try expectPixel(pixels[2], 0, 0, 0, 0);
+    try expectPixel(pixels[8], 0, 0, 255, 0);
+    try expectPixel(pixels[9], 255, 255, 255, 255);
+    try expectPixel(pixels[10], 0, 0, 0, 0);
+    try std.testing.expectEqual(@as(u8, 0x5E), m.rdram[0x1080]);
+    try std.testing.expectEqual(@as(u64, 0), m.cpu.cop0.count);
+
+    var again = try fresh();
+    defer again.deinit();
+    writeTexels(&again);
+    try runList(&again, 0, &textured_triangle);
+    var second: [16]vi_mod.Rgba = undefined;
+    try show(&again, 0x1000, 8, 2, false, &second);
+    for (pixels, second) |left, right| {
+        try expectPixel(right, left.r, left.g, left.b, left.a);
+    }
+
+    var depth = try fresh();
+    defer depth.deinit();
+    var depth_list: [17]u64 = @splat(0);
+    depth_list[0] = 0x2F00000000000000;
+    depth_list[1] = 0x2D0000000001C020;
+    depth_list[2] = 0x3F10000700001000;
+    depth_list[3] = 0x0B80000000080008;
+    try runList(&depth, 0, &depth_list);
+    try std.testing.expectEqual(@as(u8, 0), depth.rdram[0x1000]);
+
+    var fraction = try fresh();
+    defer fraction.deinit();
+    writeTexels(&fraction);
+    var fractional = textured_triangle;
+    fractional[8] = 1;
+    try std.testing.expectError(error.Refused, runList(&fraction, 0, &fractional));
+    try std.testing.expectEqual(@as(u8, 0), fraction.rdram[0x1000]);
+
+    var wide = try fresh();
+    defer wide.deinit();
+    var spans: [16]u64 = @splat(0);
+    spans[0] = 0x2F00000000000000;
+    spans[1] = 0x2D00000000100004;
+    spans[2] = 0x3F10004000001000;
+    spans[3] = 0x3510020000000000;
+    spans[4] = 0x0A80000000040004;
+    spans[5] = 0x0041000000000000;
+    spans[7] = 0x0041000000000000;
+    spans[9] = 0x0000000000010000;
+    try std.testing.expectError(error.Refused, runList(&wide, 0, &spans));
+    try std.testing.expectEqual(@as(u8, 0), wide.rdram[0x1000]);
+}
+
+test "a depth triangle with the top in the low half paints the texels" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x1080] = 0x5E;
+    writeTexels(&m);
+    var list: [20]u64 = undefined;
+    @memcpy(list[0..textured_triangle.len], &textured_triangle);
+    list[6] = 0x0B80000800080000;
+    // s, t, and w are s10.5. w is 1. s grows by one texel per pixel and t by one texel per row.
+    list[10] = 0x0000000000200000;
+    list[11] = 0x0020000000000000;
+    list[12] = 0;
+    list[13] = 0;
+    list[14] = 0x0000002000000000;
+    list[15] = 0;
+    list[16] = 0;
+    list[17] = 0;
+    list[18] = 0;
+    list[19] = 0;
+    try runList(&m, 0, &list);
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try expectPixel(pixels[1], 0, 255, 0, 0);
+    try expectPixel(pixels[8], 0, 0, 255, 0);
+    try expectPixel(pixels[9], 255, 255, 255, 255);
+    try std.testing.expectEqual(@as(u8, 0x5E), m.rdram[0x1080]);
+
+    var again = try fresh();
+    defer again.deinit();
+    writeTexels(&again);
+    try runList(&again, 0, &list);
+    var second: [16]vi_mod.Rgba = undefined;
+    try show(&again, 0x1000, 8, 2, false, &second);
+    for (pixels, second) |left, right| try expectPixel(right, left.r, left.g, left.b, left.a);
+}
+
+test "a shaded texture without depth keeps the opaque texel" {
+    var m = try fresh();
+    defer m.deinit();
+    writeTexels(&m);
+    var list: [26]u64 = @splat(0);
+    @memcpy(list[0..6], textured_triangle[0..6]);
+    list[0] = 0x2F00000000000001;
+    // Same edges as the depth triangle. Shade, then the texture. No Z bit.
+    list[6] = 0x0E80000800080000;
+    list[7] = 0x0002000000000000;
+    list[9] = 0x0002000000000000;
+    list[10] = 0x00FF00FF00FF00FF;
+    list[18] = 0x0000000000200000;
+    list[19] = 0x0020000000000000;
+    list[22] = 0x0000002000000000;
+    try runList(&m, 0, &list);
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 0, 0, 0, 0);
+    try expectPixel(pixels[1], 0, 0, 0, 0);
+    try expectPixel(pixels[8], 0, 0, 0, 0);
+    try expectPixel(pixels[9], 255, 255, 255, 255);
+}
+
+test "pipe sync and full sync finish before the end write returns" {
+    var pipe = try fresh();
+    defer pipe.deinit();
+    try runList(&pipe, 0, &.{0x37000000F800F800});
+    try std.testing.expect(pipe.rdp.status() & (1 << 5) != 0);
+    try runList(&pipe, 8, &.{0x2700000000000000});
+    try std.testing.expect(pipe.rdp.status() & (1 << 5) == 0);
+    try std.testing.expect(pipe.mi.pending & mi_mod.Mi.dp_bit == 0);
+
+    var full = try fresh();
+    defer full.deinit();
+    try runList(&full, 0, &.{0x2900000000000000});
+    try std.testing.expect(full.rdp.status() & (1 << 5) == 0);
+    try std.testing.expect(full.mi.pending & mi_mod.Mi.dp_bit != 0);
+    try std.testing.expectEqual(@as(u64, 0), full.cpu.cop0.count);
+}
+
+const prim_red = [_]u64{
+    0x2F00000000000000,
+    0x2D0000000001C020,
+    0x3F10000700001000,
+    0x3A000000FF0000FF,
+    0x3601C01C00000000,
+};
+
+test "a primitive rectangle matches the red fill and leaves an outside pixel" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x1080] = 0x5E;
+    try runList(&m, 0, &prim_red);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+    try std.testing.expectEqual(@as(u8, 0x5E), m.rdram[0x1080]);
+
+    try runList(&m, 0x40, &.{
+        0x3A00000000FF00FF,
+        0x3600000000000000,
+    });
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    try expectPixel(pixels[0], 0, 255, 0, 0);
+    try expectPixel(pixels[1], 255, 0, 0, 0);
+
+    var triangle = try fresh();
+    defer triangle.deinit();
+    triangle.rdram[0x1000] = 0x5E;
+    try runList(&triangle, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        0x0800000000000000,
+        0,
+        0,
+        0,
+    });
+    try std.testing.expectEqual(@as(u8, 0x5E), triangle.rdram[0x1000]);
+}
+
+fn paintDepth(m: *machine_mod.Machine, depth: u64, color: u64) !void {
+    try runList(m, 0, &.{
+        0x2F00000000000030,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3E10000700002000,
+        color,
+        depth,
+        0x3601C01C00000000,
+    });
+}
+
+test "an address-only depth image is 16-bit and follows the color width" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x3F10013F00001000,
+        0x3E00000000000400,
+    });
+    try std.testing.expect(m.rdp.z_set);
+    try std.testing.expect(m.rdp.z_follow_color);
+    try std.testing.expectEqual(@as(u2, 2), m.rdp.z_size);
+    try std.testing.expectEqual(@as(u32, 320), m.rdp.z_width);
+    try std.testing.expectEqual(@as(u32, 0x400), m.rdp.z_addr);
+    try runList(&m, 0, &.{0x3F1000EF00002000});
+    try std.testing.expectEqual(@as(u32, 240), m.rdp.z_width);
+    try std.testing.expectEqual(@as(u32, 0x2000), m.rdp.color_addr);
+}
+
+fn fillFar(m: *machine_mod.Machine) void {
+    var index: usize = 0;
+    while (index < 64) : (index += 1) {
+        std.mem.writeInt(u16, m.rdram[0x2000 + index * 2 ..][0..2], 0xFFFF, .big);
+    }
+}
+
+test "the nearer rectangle remains and an equal depth does not replace it" {
+    var far = try fresh();
+    defer far.deinit();
+    fillFar(&far);
+    try paintDepth(&far, 0x2E00000000010000, 0x3A000000FF0000FF);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&far, 0x1000, 8, 8, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, far.rdram[0x2000..0x2002], .big));
+    try paintDepth(&far, 0x2E00000000020000, 0x3A00000000FF00FF);
+    try show(&far, 0x1000, 8, 8, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, far.rdram[0x2000..0x2002], .big));
+
+    var near = try fresh();
+    defer near.deinit();
+    fillFar(&near);
+    try paintDepth(&near, 0x2E00000000010000, 0x3A000000FF0000FF);
+    try paintDepth(&near, 0x2E00000000000000, 0x3A00000000FF00FF);
+    try show(&near, 0x1000, 8, 8, false, &pixels);
+    try expectPixel(pixels[0], 0, 255, 0, 0);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, near.rdram[0x2000..0x2002], .big));
+
+    var equal = try fresh();
+    defer equal.deinit();
+    fillFar(&equal);
+    try paintDepth(&equal, 0x2E00000000010000, 0x3A000000FF0000FF);
+    try paintDepth(&equal, 0x2E00000000010000, 0x3A00000000FF00FF);
+    try show(&equal, 0x1000, 8, 8, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+
+    var bare = try fresh();
+    defer bare.deinit();
+    try runList(&bare, 0, &prim_red);
+    try show(&bare, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+}
+
+const green_rect = [_]u64{
+    0x2F00000000000000,
+    0x2D0000000001C020,
+    0x3F10000700001000,
+    0x3A00000000FF00FF,
+    0x3601C01C00000000,
+};
+
+fn blendRed(m: *machine_mod.Machine, rect: u64) !void {
+    try runList(m, 0x40, &.{
+        0x2F00000000000040,
+        0x3A000000FF0000FF,
+        rect,
+    });
+}
+
+test "red blended with green at half is the pinned triple" {
+    var first = try fresh();
+    defer first.deinit();
+    try runList(&first, 0, &green_rect);
+    try blendRed(&first, 0x3601C01C00000000);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&first, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 123, 123, 0, 0);
+
+    var second = try fresh();
+    defer second.deinit();
+    try runList(&second, 0, &green_rect);
+    try blendRed(&second, 0x3601C01C00000000);
+    var again: [64]vi_mod.Rgba = undefined;
+    try show(&second, 0x1000, 8, 8, false, &again);
+    for (pixels, again) |left, right| try expectPixel(right, left.r, left.g, left.b, left.a);
+
+    var partial = try fresh();
+    defer partial.deinit();
+    try runList(&partial, 0, &green_rect);
+    try blendRed(&partial, 0x3600000000000000);
+    try show(&partial, 0x1000, 8, 8, false, &pixels);
+    try expectPixel(pixels[0], 123, 123, 0, 0);
+    try expectPixel(pixels[1], 0, 255, 0, 0);
+
+    var unblended = try fresh();
+    defer unblended.deinit();
+    try runList(&unblended, 0, &prim_red);
+    try show(&unblended, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+}
+
+const shade_flat = [_]u64{
+    0x2F00000000000000,
+    0x2D0000000001C020,
+    0x3F10000700001000,
+    0x0C80000000080008,
+    0x0002000000000000,
+    0,
+    0x0002000000000000,
+    0x00FF000000000000,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+};
+
+test "a constant shade covers its pixels and leaves the next one" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u16, m.rdram[0x1004..][0..2], 0x07C0, .big);
+    try runList(&m, 0, &shade_flat);
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try expectPixel(pixels[1], 255, 0, 0, 0);
+    try expectPixel(pixels[2], 0, 255, 0, 0);
+    try expectPixel(pixels[8], 255, 0, 0, 0);
+    try expectPixel(pixels[9], 255, 0, 0, 0);
+
+    var sloped = shade_flat;
+    sloped[13] = 1;
+    var stopped = try fresh();
+    defer stopped.deinit();
+    stopped.rdram[0x1000] = 0x5E;
+    try std.testing.expectError(error.Refused, runList(&stopped, 0, &sloped));
+    try std.testing.expectEqual(@as(u8, 0x5E), stopped.rdram[0x1000]);
+}
+
+test "one edge interpolates red from 255 through 128 to 1" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u16, m.rdram[0x1006..][0..2], 0x07C0, .big);
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x0C80000000040004,
+        0x0003000000000000,
+        0,
+        0x0003000000000000,
+        0x00FF000000000000,
+        0,
+        0xFF81000000000000,
+        0,
+        0,
+        0,
+        0,
+        0,
+    });
+    var row: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &row);
+    try expectPixel(row[0], 255, 0, 0, 0);
+    try expectPixel(row[1], 132, 0, 0, 0);
+    try expectPixel(row[2], 0, 0, 0, 0);
+    try expectPixel(row[3], 0, 255, 0, 0);
+}
+
+test "eight-bit intensity expands to the byte" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x800] = 0;
+    m.rdram[0x801] = 128;
+    m.rdram[0x802] = 255;
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3D88000000000800,
+        0x3588000000000000,
+        0x3300000000002000,
+        0x2400800000000000,
+        0x0000000010000400,
+    });
+    var row: [3]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 3, 1, true, &row);
+    try expectPixel(row[0], 0, 0, 0, 0);
+    try expectPixel(row[1], 128, 128, 128, 0);
+    try expectPixel(row[2], 255, 255, 255, 0);
+}
+
+test "a four-bit intensity byte splits into white and black" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x800] = 0xF0;
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3D88000000000800,
+        0x3588000000000000,
+        0x3300000000000000,
+        0x3580000000000000,
+        0x2400400000000000,
+        0x0000000010000400,
+    });
+    var row: [2]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 2, 1, true, &row);
+    try expectPixel(row[0], 255, 255, 255, 0);
+    try expectPixel(row[1], 0, 0, 0, 0);
+}
+
+test "a four-bit index selects a 16-bit table entry" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u16, m.rdram[0x800..][0..2], 0xF800, .big);
+    std.mem.writeInt(u16, m.rdram[0x802..][0..2], 0x07C0, .big);
+    m.rdram[0x900] = 0x01;
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3D10000000000800,
+        0x3510010000000000,
+        0x330000000000F000,
+        0x3D88000000000900,
+        0x3588000000000000,
+        0x3300000000000000,
+        0x3540000000000000,
+        0x2400400000000000,
+        0x0000000010000400,
+    });
+    var row: [2]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 2, 1, true, &row);
+    try expectPixel(row[0], 255, 0, 0, 0);
+    try expectPixel(row[1], 0, 255, 0, 0);
+
+    var past = try fresh();
+    defer past.deinit();
+    std.mem.writeInt(u16, past.rdram[0x800..][0..2], 0xF800, .big);
+    past.rdram[0x900] = 0;
+    past.rdram[0x1000] = 0x5E;
+    try std.testing.expectError(error.Refused, runList(&past, 0, &.{
+        0x3D10000000000800,
+        0x3510010000000000,
+        0x330000000000F000,
+        0x3D88000000000900,
+        0x3588000000000000,
+        0x3300000000000000,
+        0x3540000000100000,
+        0x3F18000700001000,
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x2400000000000000,
+        0x0000000010000400,
+    }));
+    try std.testing.expectEqual(@as(u8, 0x5E), past.rdram[0x1000]);
+}
+
+test "a step of two texels paints every other one" {
+    var m = try fresh();
+    defer m.deinit();
+    const texels = [_]u16{ 0xF800, 0x07C0, 0x003E, 0xFFFF };
+    for (texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, m.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F10000700001000,
+        0x3D10000300000800,
+        0x3510020000000000,
+        0x3300000000003000,
+        0x2400400000000000,
+        0x0000000020000400,
+    });
+    var row: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &row);
+    try expectPixel(row[0], 255, 0, 0, 0);
+    try expectPixel(row[1], 0, 0, 255, 0);
+    try expectPixel(row[2], 0, 0, 0, 0);
+}
+
+test "environment green replaces the rectangle and primitive red still matches" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        combine_env,
+        0xFB00000000FF00FF,
+        0x3601C01C00000000,
+    });
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 0, 255, 0, 0);
+
+    var prim = try fresh();
+    defer prim.deinit();
+    try runList(&prim, 0, &prim_red);
+    try show(&prim, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+}
+
+test "one cycle multiplies the texel by the shade and shade alone ignores it" {
+    var machine = Rdp{ .allocator = std.testing.allocator };
+    machine.combine_set = true;
+    const texel = Rgb{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const shade = Rgb{ .r = 128, .g = 0, .b = 0, .a = 255 };
+    machine.combine = (@as(u64, 0xFC) << 56) | (@as(u64, 1) << 37) | (@as(u64, 4) << 32) | (@as(u64, 15) << 24) | (@as(u64, 7) << 6);
+    const mixed = mixedColor(&machine, texel, shade);
+    try std.testing.expectEqual(@as(u8, 127), mixed.r);
+    try std.testing.expectEqual(@as(u8, 0), mixed.g);
+    machine.combine = (@as(u64, 0xFC) << 56) | (@as(u64, 15) << 37) | (@as(u64, 31) << 32) | (@as(u64, 15) << 24) | (@as(u64, 4) << 6);
+    const blue = Rgb{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const alone = mixedColor(&machine, texel, blue);
+    try std.testing.expectEqual(@as(u8, 0), alone.r);
+    try std.testing.expectEqual(@as(u8, 255), alone.b);
+    machine.combine = combine_env;
+    machine.env_g = 255;
+    const green = mixedColor(&machine, texel, shade);
+    try std.testing.expectEqual(@as(u8, 0), green.r);
+    try std.testing.expectEqual(@as(u8, 255), green.g);
+}
+
+test "the red channel is the texel times the primitive, shifted by 8" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u16, m.rdram[0x800..][0..2], 0xF800, .big);
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F10000000001000,
+        0x3D10000000000800,
+        0x3510020000000000,
+        0x3300000000000000,
+        combine_mod,
+        0x3A000000800000FF,
+        0x2400000000000000,
+        0x0000000010000400,
+    });
+    var pixel: [1]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 1, 1, false, &pixel);
+    try expectPixel(pixel[0], 123, 0, 0, 0);
+}
+
+test "alpha compare skips a clear texel and keeps a set one" {
+    var clear = try fresh();
+    defer clear.deinit();
+    std.mem.writeInt(u16, clear.rdram[0x800..][0..2], 0xF800, .big);
+    std.mem.writeInt(u16, clear.rdram[0x1000..][0..2], 0x07C0, .big);
+    try runList(&clear, 0, &.{
+        0x2F00000000000001,
+        0x2D0000000001C004,
+        0x3F10000700001000,
+        0x3D10000000000800,
+        0x3510020000000000,
+        0x3300000000000000,
+        0x2400000000000000,
+        0x0000000010000400,
+    });
+    var pixel: [1]vi_mod.Rgba = undefined;
+    try show(&clear, 0x1000, 1, 1, false, &pixel);
+    try expectPixel(pixel[0], 0, 255, 0, 0);
+
+    var set = try fresh();
+    defer set.deinit();
+    std.mem.writeInt(u16, set.rdram[0x800..][0..2], 0xF801, .big);
+    std.mem.writeInt(u16, set.rdram[0x1000..][0..2], 0x07C0, .big);
+    try runList(&set, 0, &.{
+        0x2F00000000000001,
+        0x2D0000000001C004,
+        0x3F10000700001000,
+        0x3D10000000000800,
+        0x3510020000000000,
+        0x3300000000000000,
+        0x2400000000000000,
+        0x0000000010000400,
+    });
+    try show(&set, 0x1000, 1, 1, false, &pixel);
+    try expectPixel(pixel[0], 255, 0, 0, 255);
+}
+
+test "coverage from the texel alpha leaves a clear texel unpainted" {
+    var clear = try fresh();
+    defer clear.deinit();
+    std.mem.writeInt(u16, clear.rdram[0x800..][0..2], 0xF800, .big);
+    std.mem.writeInt(u16, clear.rdram[0x1000..][0..2], 0x07C0, .big);
+    try runList(&clear, 0, &.{
+        0x2F00000000001000,
+        0x2D0000000001C004,
+        0x3F10000700001000,
+        0x3D10000000000800,
+        0x3510020000000000,
+        0x3300000000000000,
+        0x2400000000000000,
+        0x0000000010000400,
+    });
+    var pixel: [1]vi_mod.Rgba = undefined;
+    try show(&clear, 0x1000, 1, 1, false, &pixel);
+    try expectPixel(pixel[0], 0, 255, 0, 0);
+}
+
+test "shade alpha keeps the texel instead of black" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdp.modes = 1 << 52;
+    // Second cycle: (texel - 0) * shade-alpha + 0.
+    m.rdp.combine = (@as(u64, 1) << 37) | (@as(u64, 11) << 32) | (@as(u64, 15) << 24) | (@as(u64, 7) << 6);
+    const red = Rgb{ .r = 200, .g = 10, .b = 20, .a = 255 };
+    const lit = Rgb{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const kept = mixedColor(&m.rdp, red, lit);
+    try std.testing.expect(kept.r > 190);
+    try std.testing.expect(kept.g < 20);
+    const unlit = Rgb{ .r = 255, .g = 255, .b = 255, .a = 0 };
+    const blank = mixedColor(&m.rdp, red, unlit);
+    try std.testing.expectEqual(@as(u8, 0), blank.r);
+}
+
+test "a half-alpha texel blends with the pixel behind it" {
+    const over = blendOver(0x00400000, .{ .r = 255, .g = 0, .b = 0, .a = 128 }, .{ .r = 0, .g = 255, .b = 0, .a = 255 });
+    try std.testing.expectEqual(@as(u8, 128), over.r);
+    try std.testing.expectEqual(@as(u8, 127), over.g);
+    const kept = blendOver(0, .{ .r = 255, .g = 0, .b = 0, .a = 128 }, .{ .r = 0, .g = 255, .b = 0, .a = 255 });
+    try std.testing.expectEqual(@as(u8, 255), kept.r);
+
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x800] = 0xFF;
+    m.rdram[0x801] = 0x80;
+    m.rdram[0x1000] = 0;
+    m.rdram[0x1001] = 255;
+    m.rdram[0x1002] = 0;
+    m.rdram[0x1003] = 255;
+    try runList(&m, 0, &.{
+        0x2F00000000400000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3D70000000000800,
+        0x3570000000000000,
+        0x3300000000000000,
+        0x2400000000000000,
+        0x0000000010000400,
+    });
+    var pixel: [1]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 1, 1, true, &pixel);
+    try expectPixel(pixel[0], 128, 255, 128, 128);
+}
+
+test "load tile copies an intensity-alpha byte" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdp.tex_set = true;
+    m.rdp.tex_format = 3;
+    m.rdp.tex_size = 1;
+    m.rdp.tex_width = 1;
+    m.rdp.tex_addr = 0x800;
+    m.rdp.tiles[0].format = 3;
+    m.rdp.tiles[0].size = 1;
+    m.rdp.tiles[0].line = 1;
+    m.rdram[0x800] = 0xF0;
+    try loadTile(&m.rdp, 0, m.rdram);
+    try std.testing.expectEqual(@as(u8, 0xF0), m.rdp.tmem[0]);
+}
+
+fn shadeDepth(depth: u64) [17]u64 {
+    var list: [17]u64 = @splat(0);
+    list[0] = 0x2F00000000000030;
+    list[1] = shade_flat[1];
+    list[2] = shade_flat[2];
+    list[3] = 0x3E10000700002000;
+    list[4] = depth;
+    @memcpy(list[5..], shade_flat[3..]);
+    return list;
+}
+
+test "a shaded triangle keeps its color against a farther rectangle" {
+    var far = try fresh();
+    defer far.deinit();
+    fillFar(&far);
+    try runList(&far, 0, &shadeDepth(0x2E00000000010000));
+    try runList(&far, 0x90, &.{
+        0x3A00000000FF00FF,
+        0x2E00000000020000,
+        0x3601C01C00000000,
+    });
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&far, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try expectPixel(pixels[2], 0, 255, 0, 0);
+
+    var near = try fresh();
+    defer near.deinit();
+    fillFar(&near);
+    try runList(&near, 0, &shadeDepth(0x2E00000000010000));
+    try runList(&near, 0x90, &.{
+        0x3A00000000FF00FF,
+        0x2E00000000000000,
+        0x3601C01C00000000,
+    });
+    try show(&near, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 0, 255, 0, 0);
+}
+
+test "two-cycle mode blends at half and an unnamed mode writes nothing" {
+    var m = try fresh();
+    defer m.deinit();
+    var index: usize = 0;
+    while (index < 64) : (index += 1) std.mem.writeInt(u16, m.rdram[0x1000 + index * 2 ..][0..2], 0x07C0, .big);
+    try runList(&m, 0x200, &.{
+        0x2F10000000000040,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        0x3601C01C00000000,
+    });
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 123, 123, 0, 0);
+
+    var unnamed = try fresh();
+    defer unnamed.deinit();
+    unnamed.rdram[0x1000] = 0x5E;
+    try runList(&unnamed, 0, &.{
+        0x2F10000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        0x3601C01C00000000,
+    });
+    try std.testing.expectEqual(@as(u8, 0x5E), unnamed.rdram[0x1000]);
+    try std.testing.expect(!unnamed.cpu.stopped);
+}
+
+test "sync load leaves the fill rectangle and does not raise the DP bit" {
+    var m = try fresh();
+    defer m.deinit();
+    var list: [6]u64 = undefined;
+    list[0] = 0x2600000000000000;
+    @memcpy(list[1..], &red_fill);
+    try runList(&m, 0, &list);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+    try std.testing.expect(m.mi.pending & mi_mod.Mi.dp_bit == 0);
+    try runList(&m, 0x30, &.{0x2900000000000000});
+    try std.testing.expect(m.mi.pending & mi_mod.Mi.dp_bit != 0);
+}
+
+test "load block copies four intensity bytes and refuses a load that does not fit" {
+    var m = try fresh();
+    defer m.deinit();
+    const bytes = [_]u8{ 1, 2, 3, 4 };
+    @memcpy(m.rdram[0x800..0x804], &bytes);
+    try runList(&m, 0, &.{
+        0x3D88000000000800,
+        0x3588000000000000,
+        0x3300000000003000,
+    });
+    try std.testing.expectEqualSlices(u8, &bytes, m.rdp.tmem[0..4]);
+
+    var tight = try fresh();
+    defer tight.deinit();
+    @memcpy(tight.rdram[0x800..0x809], &[_]u8{ 9, 9, 9, 9, 9, 9, 9, 9, 9 });
+    try std.testing.expectError(error.Refused, runList(&tight, 0, &.{
+        0x3D88000000000800,
+        0x358801FF00000000,
+        0x3300000000008000,
+    }));
+    try std.testing.expectEqual(@as(u8, 0), tight.rdp.tmem[4088]);
+}
+
+test "a no-op then the fill rectangle matches and the DP bit stays clear" {
+    var m = try fresh();
+    defer m.deinit();
+    var list: [6]u64 = undefined;
+    list[0] = 0;
+    @memcpy(list[1..], &red_fill);
+    try runList(&m, 0, &list);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+    try std.testing.expect(m.mi.pending & mi_mod.Mi.dp_bit == 0);
+    try std.testing.expect(!m.cpu.stopped);
+}
+
+test "sync tile clears busy and leaves the fill rectangle" {
+    var m = try fresh();
+    defer m.deinit();
+    var list: [6]u64 = undefined;
+    @memcpy(list[0..5], &red_fill);
+    list[5] = 0x2800000000000000;
+    try runList(&m, 0, &list);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+    try std.testing.expect(!m.rdp.pipe_busy);
+    try std.testing.expect(m.mi.pending & mi_mod.Mi.dp_bit == 0);
+}
+
+test "fog color is stored and the primitive rectangle stays red" {
+    var m = try fresh();
+    defer m.deinit();
+    var list: [6]u64 = undefined;
+    @memcpy(list[0..3], prim_red[0..3]);
+    list[3] = 0x3800000000112233;
+    list[4] = prim_red[3];
+    list[5] = prim_red[4];
+    try runList(&m, 0, &list);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+    try std.testing.expectEqual(@as(u8, 0x11), m.rdp.fog_r);
+    try std.testing.expectEqual(@as(u8, 0x22), m.rdp.fog_g);
+    try std.testing.expectEqual(@as(u8, 0x33), m.rdp.fog_b);
+}
+
+test "blend color is stored and the half blend stays the pinned triple" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &green_rect);
+    try runList(&m, 0x80, &.{0x3900000000AABBCC});
+    try blendRed(&m, 0x3601C01C00000000);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 123, 123, 0, 0);
+    try std.testing.expectEqual(@as(u8, 0xAA), m.rdp.blend_r);
+    try std.testing.expectEqual(@as(u8, 0xBB), m.rdp.blend_g);
+    try std.testing.expectEqual(@as(u8, 0xCC), m.rdp.blend_b);
+}
+
+test "key and convert words are stored and the fill stays red" {
+    var m = try fresh();
+    defer m.deinit();
+    var list: [8]u64 = undefined;
+    list[0] = 0x2A11223344556677;
+    list[1] = 0x2B0000000000ABCD;
+    list[2] = 0x2C00000000112233;
+    @memcpy(list[3..], &red_fill);
+    try runList(&m, 0, &list);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try std.testing.expectEqual(@as(u64, 0x2A11223344556677), m.rdp.key_gb);
+    try std.testing.expectEqual(@as(u64, 0x2B0000000000ABCD), m.rdp.key_r);
+    try std.testing.expectEqual(@as(u64, 0x2C00000000112233), m.rdp.convert);
+}
+
+test "a shared edge with different fractions leaves no hole" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        // Left triangle. yh is 0.25 and the right edge is x = 4 + y, stored at that yh.
+        0x0900000800080001,
+        0,
+        0x0004400000010000,
+        0,
+        0,
+        0,
+        0x3A00000000FF00FF,
+        // Right triangle. yh is 0.75 and the same edge is stored at that yh.
+        0x0980000800080003,
+        0,
+        0x0004C00000010000,
+        0x0008000000000000,
+        0,
+        0,
+    });
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &pixels);
+    var x: usize = 0;
+    while (x < 4) : (x += 1) try expectPixel(pixels[x], 255, 0, 0, 255);
+    while (x < 8) : (x += 1) try expectPixel(pixels[x], 0, 255, 0, 255);
+    x = 8;
+    while (x < 13) : (x += 1) try expectPixel(pixels[x], 255, 0, 0, 255);
+    while (x < 16) : (x += 1) try expectPixel(pixels[x], 0, 255, 0, 255);
+}
+
+test "a fractional bottom edge keeps its scanline" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        // yh = 0, ym = 0.5, yl = 0.5. The row contains the bottom edge.
+        0x0980000200020000,
+        0,
+        0,
+        0x0002000000000000,
+        0,
+        0,
+    });
+    var rows: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &rows);
+    try expectPixel(rows[0], 255, 0, 0, 255);
+    try expectPixel(rows[1], 255, 0, 0, 255);
+    try expectPixel(rows[8], 0, 0, 0, 0);
+    try expectPixel(rows[9], 0, 0, 0, 0);
+
+    var whole = try fresh();
+    defer whole.deinit();
+    try runList(&whole, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A00000000FF00FF,
+        // Lower triangle owns y = 1. Its edge at the middle vertex is the one used from there down.
+        0x0980000800040004,
+        0x0002000000000000,
+        0,
+        0x0002000000000000,
+        0,
+        0,
+        0x3A000000FF0000FF,
+        // Upper triangle ends on the integer y = 1. That row stays the lower color.
+        0x0980000400020000,
+        0,
+        0,
+        0x0002000000000000,
+        0,
+        0,
+    });
+    try show(&whole, 0x1000, 8, 2, false, &rows);
+    try expectPixel(rows[0], 255, 0, 0, 255);
+    try expectPixel(rows[1], 255, 0, 0, 255);
+    try expectPixel(rows[8], 0, 255, 0, 255);
+    try expectPixel(rows[9], 0, 255, 0, 255);
+}
+
+test "half a texel sits halfway to the next one" {
+    const pos = projectFixed(1 << 20, 1, false);
+    try std.testing.expectEqual(@as(i32, 0), pos.i);
+    try std.testing.expectEqual(@as(u8, 128), pos.f);
+    const whole = projectFixed(1 << 21, 1, false);
+    try std.testing.expectEqual(@as(i32, 1), whole.i);
+    try std.testing.expectEqual(@as(u8, 0), whole.f);
+}
+
+test "a wide flat triangle fills every pixel of its rows" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        // Left edge at 0, right edge at 6, from y = 0 to y = 6.
+        0x0980001800180000,
+        0,
+        0,
+        0x0006000000000000,
+        0,
+        0,
+    });
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    var holes: u32 = 0;
+    for (0..6) |y| {
+        for (0..6) |x| {
+            const p = pixels[y * 8 + x];
+            if (p.r != 255 or p.g != 0 or p.b != 0) holes += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), holes);
+}
+
+test "a sloping edge covers the pixels it crosses on that row" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        // Left edge fixed at 0. Right edge starts at 2 and moves to 5 across this row.
+        0x0980000400040000,
+        0,
+        0,
+        0x0002000000040000,
+        0,
+        0,
+    });
+    var row: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &row);
+    try expectPixel(row[0], 255, 0, 0, 255);
+    try expectPixel(row[1], 255, 0, 0, 255);
+    try expectPixel(row[2], 255, 0, 0, 255);
+    try expectPixel(row[3], 255, 0, 0, 255);
+    try expectPixel(row[4], 255, 0, 0, 255);
+    try expectPixel(row[5], 0, 0, 0, 0);
+}
+
+test "a fractional top keeps the edge where it was stored" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        // yh is 0.75 and the left edge sits at x = 4 there. Pulling that edge up to the top of the row would paint x = 1 instead.
+        0x0980000400040003,
+        0,
+        0x0004000000040000,
+        0x0006000000000000,
+        0,
+        0,
+    });
+    var row: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &row);
+    try expectPixel(row[1], 0, 0, 0, 0);
+    try expectPixel(row[4], 255, 0, 0, 255);
+    try expectPixel(row[5], 255, 0, 0, 255);
+    try expectPixel(row[6], 0, 0, 0, 0);
+}
+
+test "a half-pixel gap between two edges is filled" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3A000000FF0000FF,
+        // Right edge at 4.25. The center rule stops before pixel 4.
+        0x0900000800080000,
+        0,
+        0x0004400000000000,
+        0,
+        0,
+        0,
+        0x3A00000000FF00FF,
+        // Left edge at 4.75. The center rule starts at pixel 5.
+        0x0980000800080000,
+        0,
+        0x0004C00000000000,
+        0x0008000000000000,
+        0,
+        0,
+    });
+    var pixels: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &pixels);
+    try expectPixel(pixels[3], 255, 0, 0, 255);
+    try expectPixel(pixels[4], 0, 255, 0, 255);
+    try expectPixel(pixels[5], 0, 255, 0, 255);
+}
+
+test "a texel just left of the tile repeats the edge" {
+    var m = try fresh();
+    defer m.deinit();
+    writeTexels(&m);
+    var list: [20]u64 = undefined;
+    @memcpy(list[0..textured_triangle.len], &textured_triangle);
+    list[6] = 0x0B80000800080000;
+    list[10] = 0xFFE0000000200000;
+    list[11] = 0x0020000000000000;
+    list[12] = 0;
+    list[13] = 0;
+    list[14] = 0x0000002000000000;
+    list[15] = 0;
+    list[16] = 0;
+    list[17] = 0;
+    list[18] = 0;
+    list[19] = 0;
+    try runList(&m, 0, &list);
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try expectPixel(pixels[1], 255, 0, 0, 0);
+}
+
+test "screen depth keeps its order above the fraction" {
+    try std.testing.expect(depthBits(0x10000) < depthBits(0x18000));
+    try std.testing.expectEqual(depthBits(0x10000), depthBits(0x10010));
+    try std.testing.expectEqual(@as(u16, 0xFFFF), depthBits(-1));
+}
+
+test "a pixel on the same surface stays and a farther one does not" {
+    try std.testing.expect(depthPasses(0, 10, 10, 1));
+    try std.testing.expect(depthPasses(0, 9, 10, 1));
+    try std.testing.expect(!depthPasses(0, 14, 10, 1));
+    try std.testing.expect(!depthPasses(2, 10, 10, 1));
+    try std.testing.expect(depthPasses(3, 10, 10, 1));
+    try std.testing.expect(depthPasses(3, 14, 10, 4));
+    try std.testing.expect(!depthPasses(3, 15, 10, 4));
+    try std.testing.expectEqual(@as(u16, 1), dzBand(0, 0));
+    try std.testing.expectEqual(@as(u16, 3), dzBand(3 << 15, 1 << 15));
+}
+
+test "a triangle that slopes away still fills its row" {
+    var m = try fresh();
+    defer m.deinit();
+    fillFar(&m);
+    try runList(&m, 0, &.{
+        0x2F00000000000030,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x3E10000700002000,
+        0x3A000000FF0000FF,
+        0x0980001000100000,
+        0,
+        0,
+        0x0006000000000000,
+        0x0100000000100000,
+        0,
+    });
+    var pixels: [32]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 4, false, &pixels);
+    for (0..6) |x| try expectPixel(pixels[x], 255, 0, 0, 255);
+}
+
+test "a color-index block load copies the indexed bytes" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdp.tex_set = true;
+    m.rdp.tex_format = 2;
+    m.rdp.tex_size = 2;
+    m.rdp.tex_addr = 0x800;
+    m.rdp.tiles[0].format = 2;
+    m.rdp.tiles[0].size = 2;
+    m.rdram[0x800] = 0xAB;
+    m.rdram[0x801] = 0xCD;
+    try loadBlock(&m.rdp, 0, m.rdram);
+    try std.testing.expectEqual(@as(u8, 0xAB), m.rdp.tmem[0]);
+    try std.testing.expectEqual(@as(u8, 0xCD), m.rdp.tmem[1]);
+
+    m.rdp.tex_size = 1;
+    m.rdp.tiles[0].size = 1;
+    m.rdram[0x800] = 0x11;
+    m.rdram[0x801] = 0x22;
+    try loadBlock(&m.rdp, @as(u64, 1) << 12, m.rdram);
+    try std.testing.expectEqual(@as(u8, 0x11), m.rdp.tmem[0]);
+    try std.testing.expectEqual(@as(u8, 0x22), m.rdp.tmem[1]);
+}
+
+test "load tlut paints index 0 red and index 1 green" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u16, m.rdram[0x800..][0..2], 0xF800, .big);
+    std.mem.writeInt(u16, m.rdram[0x802..][0..2], 0x07C0, .big);
+    m.rdram[0x900] = 0x01;
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3D10000000000800,
+        0x3000000000004000,
+        0x3D88000000000900,
+        0x3588000000000000,
+        0x3300000000000000,
+        0x3540000000000000,
+        0x2400400000000000,
+        0x0000000010000400,
+    });
+    var row: [2]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 2, 1, true, &row);
+    try expectPixel(row[0], 255, 0, 0, 0);
+    try expectPixel(row[1], 0, 255, 0, 0);
+}
+
+fn paintByte(bytes: []const u8, image: u64, tile: u64, rect: u64) !machine_mod.Machine {
+    var m = try fresh();
+    errdefer m.deinit();
+    @memcpy(m.rdram[0x800..][0..bytes.len], bytes);
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        image,
+        tile,
+        0x3300000000000000,
+        rect,
+        0x0000000010000400,
+    });
+    return m;
+}
+
+test "a 16-bit intensity texel keeps its alpha" {
+    var m = try paintByte(&.{ 0x80, 0xFF }, 0x3D70000000000800, 0x3570000000000000, 0x2400000000000000);
+    defer m.deinit();
+    var row: [1]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 1, 1, true, &row);
+    try expectPixel(row[0], 128, 128, 128, 255);
+    var again = try paintByte(&.{ 0x80, 0xFF }, 0x3D70000000000800, 0x3570000000000000, 0x2400000000000000);
+    defer again.deinit();
+    var second: [1]vi_mod.Rgba = undefined;
+    try show(&again, 0x1000, 1, 1, true, &second);
+    try expectPixel(second[0], 128, 128, 128, 255);
+}
+
+test "an 8-bit intensity-alpha texel splits the nibbles" {
+    var m = try paintByte(&.{0xF0}, 0x3D68000000000800, 0x3568000000000000, 0x2400000000000000);
+    defer m.deinit();
+    var row: [1]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 1, 1, true, &row);
+    try expectPixel(row[0], 255, 255, 255, 0);
+}
+
+test "a 4-bit intensity-alpha byte splits into white and black" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x800] = 0xF0;
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3D68000000000800,
+        0x3568000000000000,
+        0x3300000000000000,
+        0x3560000000000000,
+        0x2400400000000000,
+        0x0000000010000400,
+    });
+    var row: [2]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 2, 1, true, &row);
+    try expectPixel(row[0], 255, 255, 255, 255);
+    try expectPixel(row[1], 0, 0, 0, 0);
+}
+
+test "a 32-bit texel replaces the pixel" {
+    var m = try paintByte(&.{ 0x11, 0x22, 0x33, 0x44 }, 0x3D18000000000800, 0x3518000000000000, 0x2400000000000000);
+    defer m.deinit();
+    var row: [1]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 1, 1, true, &row);
+    try expectPixel(row[0], 0x11, 0x22, 0x33, 0x44);
+}
+
+test "a yuv tile writes nothing and stops" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x1000] = 0x5E;
+    try std.testing.expectError(error.Refused, runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3530000000000000,
+        0x2400000000000000,
+        0x0000000010000400,
+    }));
+    try std.testing.expectEqual(@as(u8, 0x5E), m.rdram[0x1000]);
+}
+
+test "a finished command before a partial rectangle still runs" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u64, m.rdram[0..8], 0x2900000000000000, .big);
+    std.mem.writeInt(u64, m.rdram[8..16], 0xE400000000000000, .big);
+    try m.rdp.writeReg(0x00, 0, m.rdram, &m.rsp.dmem, &m.mi);
+    try m.rdp.writeReg(0x04, 16, m.rdram, &m.rsp.dmem, &m.mi);
+    try std.testing.expectEqual(@as(usize, 1), m.rdp.commands.items.len);
+    try std.testing.expectEqual(@as(u6, 0x29), m.rdp.commands.items[0].op);
+    try std.testing.expect(m.mi.pending & mi_mod.Mi.dp_bit != 0);
+    try std.testing.expect(!m.cpu.stopped);
+    try std.testing.expectEqual(@as(u32, 16), m.rdp.current);
+}
+
+test "a block load with a line step skips to the next line" {
+    var m = try fresh();
+    defer m.deinit();
+    for (0..16) |index| m.rdram[0x800 + index] = @intCast(index);
+    @memset(m.rdp.tmem[0..32], 0x5E);
+    try runList(&m, 0, &.{
+        0x3D10000000000800,
+        0x3510040000000010,
+        0x3300000000007800,
+    });
+    try std.testing.expectEqualSlices(u8, m.rdram[0x800..0x808], m.rdp.tmem[0..8]);
+    try std.testing.expectEqual(@as(u8, 0x5E), m.rdp.tmem[8]);
+    try std.testing.expectEqualSlices(u8, m.rdram[0x808..0x810], m.rdp.tmem[16..24]);
 }

@@ -1,4 +1,6 @@
 //! RSP data memory, instruction memory, and the scalar instruction set.
+//! Multiply and divide write HI and LO. A likely branch can skip its slot.
+//! A partial word merges into the bytes it covers.
 
 const std = @import("std");
 const bus = @import("bus.zig");
@@ -17,13 +19,14 @@ const sp_pending: u32 = 1;
 
 pub const Write = enum { ok, absent, denied };
 pub const Retire = enum { retired, idle, stop };
-const Flow = union(enum) { next, stop, branch: u32 };
-const Delay = struct { word: u32, target: u32 };
+const Branch = struct { target: u32, nullify: bool };
+const Flow = union(enum) { next, stop, branch: Branch };
+const Delay = struct { word: u32, target: u32, nullify: bool };
 
 pub const Rsp = struct {
-    dmem: [bank_bytes]u8 = [_]u8{0} ** bank_bytes,
-    imem: [bank_bytes]u8 = [_]u8{0} ** bank_bytes,
-    r: [32]u32 = [_]u32{0} ** 32,
+    dmem: [bank_bytes]u8 = @splat(0),
+    imem: [bank_bytes]u8 = @splat(0),
+    r: [32]u32 = @splat(0),
     pc: u32 = 0,
     halted: bool = true,
     broke: bool = false,
@@ -37,6 +40,8 @@ pub const Rsp = struct {
     pending_sp: ?u32 = null,
     pending_ram: ?u32 = null,
     delay: ?Delay = null,
+    hi: u32 = 0,
+    lo: u32 = 0,
     stopped: bool = false,
     dpc: ?*rdp_mod.Rdp = null,
     vu: vu_mod.Vu = .{},
@@ -56,11 +61,27 @@ pub const Rsp = struct {
         return retired;
     }
 
+    /// The graphics task starts after its list is built. Matching the main processor one instruction at a time ends the frame in the middle of that list, so the rest of the model is never drawn.
+    pub fn pullAhead(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi, dpc: *rdp_mod.Rdp, steps: u32) bool {
+        const saved = self.dpc;
+        self.dpc = dpc;
+        defer self.dpc = saved;
+        var left = steps;
+        while (left > 0 and !self.halted and !self.stopped) : (left -= 1) {
+            if (self.step(rdram, mi) == .stop) return false;
+        }
+        return true;
+    }
+
     pub fn step(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi) Retire {
         if (self.stopped) return .stop;
         if (self.halted) return .idle;
         if (self.delay) |slot| {
             self.delay = null;
+            if (slot.nullify) {
+                self.pc = slot.target;
+                return self.retire();
+            }
             if (isBranch(slot.word)) {
                 self.stopped = true;
                 return .stop;
@@ -84,7 +105,7 @@ pub const Rsp = struct {
                 return .stop;
             },
             .next => self.pc = (self.pc +% 4) & 0xFFC,
-            .branch => |target| self.arm(target),
+            .branch => |go| self.arm(go),
         }
         return self.retire();
     }
@@ -136,7 +157,9 @@ pub const Rsp = struct {
             0x1C => self.sem = value & 1,
             0x20...0x3C => {
                 const dpc = self.dpc orelse return .absent;
-                dpc.writeReg(offset - 0x20, value, rdram, &self.dmem, mi) catch return .denied;
+                dpc.hold_dp = true;
+                defer dpc.hold_dp = false;
+                dpc.writeReg(offset - 0x20, value, rdram, &self.dmem, mi) catch return .ok;
             },
             else => return .absent,
         }
@@ -153,9 +176,9 @@ pub const Rsp = struct {
         return .retired;
     }
 
-    fn arm(self: *Rsp, target: u32) void {
+    fn arm(self: *Rsp, go: Branch) void {
         const slot = (self.pc +% 4) & 0xFFC;
-        self.delay = .{ .word = self.fetch(slot), .target = target & 0xFFC };
+        self.delay = .{ .word = self.fetch(slot), .target = go.target & 0xFFC, .nullify = go.nullify };
         self.pc = slot;
     }
 
@@ -167,15 +190,19 @@ pub const Rsp = struct {
         switch (op) {
             0 => return self.special(mi, word),
             1 => return self.regimm(word),
-            2 => return .{ .branch = jumpTarget(word) },
+            2 => return jumped(jumpTarget(word), false),
             3 => {
                 self.set(31, (self.pc +% 8) & 0xFFC);
-                return .{ .branch = jumpTarget(word) };
+                return jumped(jumpTarget(word), false);
             },
-            4 => return self.condBranch(self.get(source) == self.get(target), imm),
-            5 => return self.condBranch(self.get(source) != self.get(target), imm),
-            6 => return self.condBranch(@as(i32, @bitCast(self.get(source))) <= 0, imm),
-            7 => return self.condBranch(@as(i32, @bitCast(self.get(source))) > 0, imm),
+            4 => return self.condBranch(self.get(source) == self.get(target), imm, false),
+            5 => return self.condBranch(self.get(source) != self.get(target), imm, false),
+            6 => return self.condBranch(@as(i32, @bitCast(self.get(source))) <= 0, imm, false),
+            7 => return self.condBranch(@as(i32, @bitCast(self.get(source))) > 0, imm, false),
+            0x14 => return self.condBranch(self.get(source) == self.get(target), imm, true),
+            0x15 => return self.condBranch(self.get(source) != self.get(target), imm, true),
+            0x16 => return self.condBranch(@as(i32, @bitCast(self.get(source))) <= 0, imm, true),
+            0x17 => return self.condBranch(@as(i32, @bitCast(self.get(source))) > 0, imm, true),
             8, 9 => {
                 self.set(target, self.get(source) +% sext16(imm));
                 return .next;
@@ -201,12 +228,16 @@ pub const Rsp = struct {
             0x10 => return self.cop0(rdram, mi, word),
             0x20 => return self.load(source, target, imm, 1, true),
             0x21 => return self.load(source, target, imm, 2, true),
+            0x22 => return self.partial(source, target, imm, true, false),
             0x23 => return self.load(source, target, imm, 4, false),
             0x24 => return self.load(source, target, imm, 1, false),
             0x25 => return self.load(source, target, imm, 2, false),
+            0x26 => return self.partial(source, target, imm, false, false),
             0x28 => return self.store(source, target, imm, 1),
             0x29 => return self.store(source, target, imm, 2),
+            0x2A => return self.partial(source, target, imm, true, true),
             0x2B => return self.store(source, target, imm, 4),
+            0x2E => return self.partial(source, target, imm, false, true),
             0x12, 0x32, 0x3A => return if (self.vu.exec(&self.dmem, &self.r, word)) .stop else .next,
             else => return .stop,
         }
@@ -219,17 +250,14 @@ pub const Rsp = struct {
         const amount: u5 = @truncate(word >> 6);
         switch (word & 0x3F) {
             0x00 => {
-                if (source != 0) return .stop;
                 self.set(dest, self.get(target) << amount);
                 return .next;
             },
             0x02 => {
-                if (source != 0) return .stop;
                 self.set(dest, self.get(target) >> amount);
                 return .next;
             },
             0x03 => {
-                if (source != 0) return .stop;
                 self.set(dest, sra(self.get(target), amount));
                 return .next;
             },
@@ -245,17 +273,65 @@ pub const Rsp = struct {
                 self.set(dest, sra(self.get(target), @truncate(self.get(source))));
                 return .next;
             },
-            0x08 => return .{ .branch = self.get(source) & 0xFFC },
+            0x08 => return jumped(self.get(source) & 0xFFC, false),
             0x09 => {
                 const link = (self.pc +% 8) & 0xFFC;
                 const go = self.get(source) & 0xFFC;
                 self.set(dest, link);
-                return .{ .branch = go };
+                return jumped(go, false);
+            },
+            0x10 => {
+                self.set(dest, self.hi);
+                return .next;
+            },
+            0x11 => {
+                self.hi = self.get(source);
+                return .next;
+            },
+            0x12 => {
+                self.set(dest, self.lo);
+                return .next;
+            },
+            0x13 => {
+                self.lo = self.get(source);
+                return .next;
+            },
+            0x18 => {
+                const prod = product(self.get(source), self.get(target), true);
+                self.lo = prod.lo;
+                self.hi = prod.hi;
+                return .next;
+            },
+            0x19 => {
+                const prod = product(self.get(source), self.get(target), false);
+                self.lo = prod.lo;
+                self.hi = prod.hi;
+                return .next;
+            },
+            0x1A => {
+                const quot = divide(self.get(source), self.get(target), true);
+                self.lo = quot.lo;
+                self.hi = quot.hi;
+                return .next;
+            },
+            0x1B => {
+                const quot = divide(self.get(source), self.get(target), false);
+                self.lo = quot.lo;
+                self.hi = quot.hi;
+                return .next;
             },
             0x0D => {
                 self.halted = true;
                 self.broke = true;
                 if (self.intbreak) mi.pending |= sp_pending;
+                // Signal 2 means the graphics task finished. The full-sync interrupt is held until this break so the task signal is seen first. A yield (signal 1) must leave both the pipe and that interrupt alone, or the rest of the model is never drawn.
+                if ((self.signals & 4) != 0) if (self.dpc) |dpc| {
+                    if (dpc.pipe_busy or dpc.dp_late) {
+                        dpc.pipe_busy = false;
+                        dpc.dp_late = false;
+                        mi.pending |= mi_mod.Mi.dp_bit;
+                    }
+                };
                 return .next;
             },
             0x20, 0x21 => {
@@ -290,14 +366,15 @@ pub const Rsp = struct {
 
     fn regimm(self: *Rsp, word: u32) Flow {
         const which = rt(word);
-        if (which == 0x10 or which == 0x11) self.set(31, (self.pc +% 8) & 0xFFC);
+        if (which == 0x10 or which == 0x11 or which == 0x12 or which == 0x13) self.set(31, (self.pc +% 8) & 0xFFC);
         const signed = @as(i32, @bitCast(self.get(rs(word))));
+        const likely = which == 2 or which == 3 or which == 0x12 or which == 0x13;
         const take = switch (which) {
-            0, 0x10 => signed < 0,
-            1, 0x11 => signed >= 0,
+            0, 2, 0x10, 0x12 => signed < 0,
+            1, 3, 0x11, 0x13 => signed >= 0,
             else => return .stop,
         };
-        return self.condBranch(take, immediate(word));
+        return self.condBranch(take, immediate(word), likely);
     }
 
     fn cop0(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi, word: u32) Flow {
@@ -317,9 +394,24 @@ pub const Rsp = struct {
         return .stop;
     }
 
-    fn condBranch(self: *Rsp, take: bool, imm: u16) Flow {
+    fn condBranch(self: *Rsp, take: bool, imm: u16, likely: bool) Flow {
         const target = if (take) self.branchTo(imm) else (self.pc +% 8) & 0xFFC;
-        return .{ .branch = target };
+        return jumped(target, likely and !take);
+    }
+
+    fn partial(self: *Rsp, base: u5, reg: u5, imm: u16, left: bool, writing: bool) Flow {
+        const ea = (self.get(base) +% sext16(imm)) & 0xFFF;
+        const aligned = ea & 0xFFC;
+        const low: u2 = @truncate(ea);
+        const old = self.readWrap(aligned, 4);
+        if (writing) {
+            const merged = if (left) mergeSwl(old, self.get(reg), low) else mergeSwr(old, self.get(reg), low);
+            self.writeWrap(aligned, merged, 4);
+            return .next;
+        }
+        const merged = if (left) mergeLwl(self.get(reg), old, low) else mergeLwr(self.get(reg), old, low);
+        self.set(reg, merged);
+        return .next;
     }
 
     fn branchTo(self: *const Rsp, imm: u16) u32 {
@@ -465,9 +557,63 @@ fn isBranch(word: u32) bool {
     }
     if (op == 1) {
         const which = (word >> 16) & 31;
-        return which == 0 or which == 1 or which == 0x10 or which == 0x11;
+        return which <= 3 or (which >= 0x10 and which <= 0x13);
     }
-    return op >= 2 and op <= 7;
+    return (op >= 2 and op <= 7) or (op >= 0x14 and op <= 0x17);
+}
+
+fn jumped(target: u32, nullify: bool) Flow {
+    return .{ .branch = .{ .target = target, .nullify = nullify } };
+}
+
+const Pair = struct { lo: u32, hi: u32 };
+
+fn product(left: u32, right: u32, signed: bool) Pair {
+    if (signed) {
+        const wide = @as(i64, @as(i32, @bitCast(left))) * @as(i64, @as(i32, @bitCast(right)));
+        const bits: u64 = @bitCast(wide);
+        return .{ .lo = @truncate(bits), .hi = @truncate(bits >> 32) };
+    }
+    const wide = @as(u64, left) * @as(u64, right);
+    return .{ .lo = @truncate(wide), .hi = @truncate(wide >> 32) };
+}
+
+fn divide(left: u32, right: u32, signed: bool) Pair {
+    if (right == 0) {
+        const negative = signed and @as(i32, @bitCast(left)) < 0;
+        return .{ .lo = if (negative) 1 else 0xFFFFFFFF, .hi = left };
+    }
+    if (signed and left == 0x80000000 and right == 0xFFFFFFFF) return .{ .lo = left, .hi = 0 };
+    if (signed) {
+        const ns: i32 = @bitCast(left);
+        const ds: i32 = @bitCast(right);
+        return .{ .lo = @bitCast(@divTrunc(ns, ds)), .hi = @bitCast(@rem(ns, ds)) };
+    }
+    return .{ .lo = left / right, .hi = left % right };
+}
+
+fn mergeLwl(old: u32, word: u32, low: u2) u32 {
+    const shift: u5 = @as(u5, low) << 3;
+    const mask = @as(u32, 0xFFFFFFFF) << shift;
+    return (old & ~mask) | ((word << shift) & mask);
+}
+
+fn mergeLwr(old: u32, word: u32, low: u2) u32 {
+    const shift: u5 = (@as(u5, 3) - @as(u5, low)) << 3;
+    const mask = @as(u32, 0xFFFFFFFF) >> shift;
+    return (old & ~mask) | ((word >> shift) & mask);
+}
+
+fn mergeSwl(old: u32, data: u32, low: u2) u32 {
+    const shift: u5 = @as(u5, low) << 3;
+    const mask = @as(u32, 0xFFFFFFFF) >> shift;
+    return (old & ~mask) | ((data >> shift) & mask);
+}
+
+fn mergeSwr(old: u32, data: u32, low: u2) u32 {
+    const shift: u5 = (@as(u5, 3) - @as(u5, low)) << 3;
+    const mask = @as(u32, 0xFFFFFFFF) << shift;
+    return (old & ~mask) | ((data << shift) & mask);
 }
 
 fn jumpTarget(word: u32) u32 {
@@ -653,6 +799,22 @@ test "a transfer round trip, a skipped row, and a range error" {
     try std.testing.expectEqual(@as(u32, 8), m.rsp.ram_addr);
     try std.testing.expectEqual(@as(u32, 0xFF8), m.rsp.length);
     try std.testing.expectEqual(@as(u32, 0), m.rsp.status() & 0x1C);
+
+    var imem = try fresh();
+    defer imem.deinit();
+    std.mem.writeInt(u32, imem.rdram[0..4], 0x11111111, .big);
+    try std.testing.expectEqual(Write.ok, imem.rsp.writeReg(0x00, 0x1000, imem.rdram, &imem.mi));
+    try std.testing.expectEqual(Write.ok, imem.rsp.writeReg(0x04, 0, imem.rdram, &imem.mi));
+    try std.testing.expectEqual(Write.ok, imem.rsp.writeReg(0x08, 0, imem.rdram, &imem.mi));
+    try std.testing.expectEqual(@as(u32, 0x11111111), std.mem.readInt(u32, imem.rsp.imem[0..4], .big));
+    try std.testing.expect(imem.rsp.halted);
+    std.mem.writeInt(u32, imem.rdram[0..4], 0x22222222, .big);
+    try std.testing.expectEqual(Write.ok, imem.rsp.writeReg(0x00, 0x1000, imem.rdram, &imem.mi));
+    try std.testing.expectEqual(Write.ok, imem.rsp.writeReg(0x04, 0, imem.rdram, &imem.mi));
+    try std.testing.expectEqual(Write.ok, imem.rsp.writeReg(0x08, 0, imem.rdram, &imem.mi));
+    try std.testing.expectEqual(@as(u32, 0x22222222), std.mem.readInt(u32, imem.rsp.imem[0..4], .big));
+    try std.testing.expectEqual(@as(u32, 0), imem.rsp.status() & 0xC);
+    try std.testing.expect(imem.rsp.halted);
     m.rsp.dmem[0] = 9;
     try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x00, 0, m.rdram, &m.mi));
     try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x04, 0, m.rdram, &m.mi));
@@ -710,6 +872,28 @@ test "semaphore through the main processor and through mfc0" {
     try std.testing.expect(broke.mi.pending & sp_pending != 0);
     try std.testing.expect(!broke.cpu.stopped);
     try std.testing.expect(!broke.rsp.stopped);
+
+    var yielded = try fresh();
+    defer yielded.deinit();
+    yielded.rsp.dpc = &yielded.rdp;
+    yielded.rdp.pipe_busy = true;
+    yielded.rsp.signals = 1;
+    yielded.rsp.halted = false;
+    putWords(&yielded.rsp.imem, &.{0x0000000D});
+    try std.testing.expectEqual(@as(u32, 1), yielded.rsp.run(yielded.rdram, &yielded.mi, 1));
+    try std.testing.expect(yielded.rdp.pipe_busy);
+    try std.testing.expect(yielded.mi.pending & mi_mod.Mi.dp_bit == 0);
+
+    var done = try fresh();
+    defer done.deinit();
+    done.rsp.dpc = &done.rdp;
+    done.rdp.pipe_busy = true;
+    done.rsp.signals = 4;
+    done.rsp.halted = false;
+    putWords(&done.rsp.imem, &.{0x0000000D});
+    try std.testing.expectEqual(@as(u32, 1), done.rsp.run(done.rdram, &done.mi, 1));
+    try std.testing.expect(!done.rdp.pipe_busy);
+    try std.testing.expect(done.mi.pending & mi_mod.Mi.dp_bit != 0);
 
     var step = try fresh();
     defer step.deinit();
@@ -780,7 +964,7 @@ test "the main processor sees both memories and a running program counter stops"
 
     var halted = try fresh();
     defer halted.deinit();
-    halted.rsp.delay = .{ .word = 1, .target = 4 };
+    halted.rsp.delay = .{ .word = 1, .target = 4, .nullify = false };
     try std.testing.expect(halted.write(.physical, pc_base, .word, 0x23) == null);
     try std.testing.expectEqual(@as(u32, 0x20), halted.rsp.pc);
     try std.testing.expect(halted.rsp.delay == null);
@@ -842,7 +1026,7 @@ test "fractional multiply, broadcast, and a one-lane move" {
 
     m.rsp.pc = 0;
     m.rsp.halted = false;
-    m.rsp.vu.v[0].lane = .{1} ** 8;
+    m.rsp.vu.v[0].lane = @splat(1);
     m.rsp.vu.v[1].lane = .{ 5, 9, 9, 9, 9, 9, 9, 9 };
     // vadd v2, v0, v1[0]
     putWords(&m.rsp.imem, &.{0x4B010090});
@@ -851,7 +1035,7 @@ test "fractional multiply, broadcast, and a one-lane move" {
 
     m.rsp.pc = 0;
     m.rsp.halted = false;
-    m.rsp.vu.v[2].lane = .{0x1111} ** 8;
+    m.rsp.vu.v[2].lane = @splat(0x1111);
     m.rsp.vu.v[1].lane = .{ 0x2222, 0x2222, 0x2222, 0xABCD, 0x2222, 0x2222, 0x2222, 0x2222 };
     // vmov v2[3], v1[3]
     putWords(&m.rsp.imem, &.{0x4A0118B3});
@@ -859,4 +1043,428 @@ test "fractional multiply, broadcast, and a one-lane move" {
     try std.testing.expectEqual(@as(u16, 0xABCD), m.rsp.vu.v[2].lane[3]);
     try std.testing.expectEqual(@as(u16, 0x1111), m.rsp.vu.v[2].lane[0]);
     try std.testing.expectEqual(@as(u16, 0x1111), m.rsp.vu.v[2].lane[4]);
+}
+
+fn encR(rs_: u32, rt_: u32, rd_: u32, sa: u32, funct: u32) u32 {
+    return (rs_ << 21) | (rt_ << 16) | (rd_ << 11) | (sa << 6) | funct;
+}
+
+fn encI(op: u32, rs_: u32, rt_: u32, imm: u32) u32 {
+    return (op << 26) | (rs_ << 21) | (rt_ << 16) | (imm & 0xFFFF);
+}
+
+fn runRsp(m: *machine_mod.Machine, words: []const u32) u32 {
+    putWords(&m.rsp.imem, words);
+    m.rsp.halted = false;
+    return m.rsp.run(m.rdram, &m.mi, @intCast(words.len));
+}
+
+test "multiply, divide, and a shift with rs set" {
+    const first = try pinProduct();
+    const second = try pinProduct();
+    try std.testing.expectEqual(first.lo, second.lo);
+    try std.testing.expectEqual(first.hi, second.hi);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFEB), first.lo);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), first.hi);
+}
+
+const ProductPin = struct { lo: u32, hi: u32 };
+
+fn pinProduct() !ProductPin {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.r[1] = 7;
+    m.rsp.r[2] = @bitCast(@as(i32, -3));
+    // mult r1, r2; mflo r3; mfhi r4
+    try std.testing.expectEqual(@as(u32, 3), runRsp(&m, &.{ encR(1, 2, 0, 0, 0x18), encR(0, 0, 3, 0, 0x12), encR(0, 0, 4, 0, 0x10) }));
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFEB), m.rsp.r[3]);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), m.rsp.r[4]);
+    try std.testing.expect(!m.rsp.stopped);
+
+    m.rsp.pc = 0;
+    m.rsp.halted = false;
+    m.rsp.r[1] = 0x80000000;
+    m.rsp.r[2] = 2;
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&m, &.{encR(1, 2, 0, 0, 0x19)}));
+    try std.testing.expectEqual(@as(u32, 0), m.rsp.lo);
+    try std.testing.expectEqual(@as(u32, 1), m.rsp.hi);
+
+    m.rsp.pc = 0;
+    m.rsp.halted = false;
+    m.rsp.r[1] = 20;
+    m.rsp.r[2] = 3;
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&m, &.{encR(1, 2, 0, 0, 0x1A)}));
+    try std.testing.expectEqual(@as(u32, 6), m.rsp.lo);
+    try std.testing.expectEqual(@as(u32, 2), m.rsp.hi);
+
+    m.rsp.pc = 0;
+    m.rsp.halted = false;
+    m.rsp.r[1] = 0xFFFFFFFF;
+    m.rsp.r[2] = 0;
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&m, &.{encR(1, 2, 0, 0, 0x1A)}));
+    try std.testing.expectEqual(@as(u32, 1), m.rsp.lo);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), m.rsp.hi);
+
+    m.rsp.pc = 0;
+    m.rsp.halted = false;
+    m.rsp.r[1] = 5;
+    m.rsp.r[2] = 0;
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&m, &.{encR(1, 2, 0, 0, 0x1B)}));
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), m.rsp.lo);
+    try std.testing.expectEqual(@as(u32, 5), m.rsp.hi);
+
+    m.rsp.pc = 0;
+    m.rsp.halted = false;
+    m.rsp.r[1] = 0x80000000;
+    m.rsp.r[2] = 0xFFFFFFFF;
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&m, &.{encR(1, 2, 0, 0, 0x1A)}));
+    try std.testing.expectEqual(@as(u32, 0x80000000), m.rsp.lo);
+    try std.testing.expectEqual(@as(u32, 0), m.rsp.hi);
+
+    m.rsp.pc = 0;
+    m.rsp.halted = false;
+    m.rsp.r[2] = 1;
+    // sll r3, r2, 4 with rs = 1, then the same shift with rs = 0
+    try std.testing.expectEqual(@as(u32, 2), runRsp(&m, &.{ encR(1, 2, 3, 4, 0), encR(0, 2, 4, 4, 0) }));
+    try std.testing.expectEqual(@as(u32, 16), m.rsp.r[3]);
+    try std.testing.expectEqual(@as(u32, 16), m.rsp.r[4]);
+    try std.testing.expect(!m.rsp.stopped);
+
+    const sum = try runSum();
+    try std.testing.expectEqual(@as(u32, 5), sum);
+    return .{ .lo = 0xFFFFFFEB, .hi = 0xFFFFFFFF };
+}
+
+test "a likely branch skips a slot that would stop" {
+    var taken = try fresh();
+    defer taken.deinit();
+    // beql r0, r0, +1; ori r2, r0, 7; break
+    try std.testing.expectEqual(@as(u32, 3), runRsp(&taken, &.{ encI(0x14, 0, 0, 1), encI(0x0D, 0, 2, 7), 0x0000000D }));
+    try std.testing.expectEqual(@as(u32, 7), taken.rsp.r[2]);
+    try std.testing.expect(taken.rsp.halted and taken.rsp.broke);
+    try std.testing.expect(!taken.rsp.stopped);
+
+    var skipped = try fresh();
+    defer skipped.deinit();
+    skipped.rsp.r[1] = 1;
+    skipped.rsp.r[5] = 2;
+    // beql r1, r5, +1; beq r0, r0, 0; ori r2, r0, 9; break
+    try std.testing.expectEqual(@as(u32, 4), runRsp(&skipped, &.{ encI(0x14, 1, 5, 1), encI(4, 0, 0, 0), encI(0x0D, 0, 2, 9), 0x0000000D }));
+    try std.testing.expectEqual(@as(u32, 9), skipped.rsp.r[2]);
+    try std.testing.expect(!skipped.rsp.stopped);
+    try std.testing.expect(skipped.rsp.halted and skipped.rsp.broke);
+
+    var link = try fresh();
+    defer link.deinit();
+    link.rsp.r[1] = 1;
+    // bltzall r1, +1; beq r0, r0, 0; ori r2, r0, 4; break
+    try std.testing.expectEqual(@as(u32, 4), runRsp(&link, &.{ encI(1, 1, 0x12, 1), encI(4, 0, 0, 0), encI(0x0D, 0, 2, 4), 0x0000000D }));
+    try std.testing.expectEqual(@as(u32, 4), link.rsp.r[2]);
+    try std.testing.expectEqual(@as(u32, 8), link.rsp.r[31]);
+    try std.testing.expect(!link.rsp.stopped);
+}
+
+test "two partial loads assemble a word" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.dmem[0] = 0xAA;
+    m.rsp.dmem[1] = 0x11;
+    m.rsp.dmem[2] = 0x22;
+    m.rsp.dmem[3] = 0x33;
+    m.rsp.dmem[4] = 0x44;
+    m.rsp.dmem[5] = 0xBB;
+    // lwl r2, 1(r0); lwr r2, 4(r0)
+    try std.testing.expectEqual(@as(u32, 2), runRsp(&m, &.{ encI(0x22, 0, 2, 1), encI(0x26, 0, 2, 4) }));
+    try std.testing.expectEqual(@as(u32, 0x11223344), m.rsp.r[2]);
+    try std.testing.expect(!m.rsp.stopped);
+
+    var again = try fresh();
+    defer again.deinit();
+    again.rsp.dmem[0] = 0xAA;
+    again.rsp.dmem[1] = 0x11;
+    again.rsp.dmem[2] = 0x22;
+    again.rsp.dmem[3] = 0x33;
+    again.rsp.dmem[4] = 0x44;
+    again.rsp.dmem[5] = 0xBB;
+    try std.testing.expectEqual(@as(u32, 2), runRsp(&again, &.{ encI(0x22, 0, 2, 1), encI(0x26, 0, 2, 4) }));
+    try std.testing.expectEqual(m.rsp.r[2], again.rsp.r[2]);
+
+    var stored = try fresh();
+    defer stored.deinit();
+    std.mem.writeInt(u32, stored.rsp.dmem[0..4], 0x01020304, .big);
+    stored.rsp.dmem[4] = 0x55;
+    stored.rsp.r[2] = 0xAABBCCDD;
+    // swl r2, 1(r0)
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&stored, &.{encI(0x2A, 0, 2, 1)}));
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0xAA, 0xBB, 0xCC }, stored.rsp.dmem[0..4]);
+    try std.testing.expectEqual(@as(u8, 0x55), stored.rsp.dmem[4]);
+
+    var mis = try fresh();
+    defer mis.deinit();
+    mis.rsp.dmem[0] = 0x11;
+    mis.rsp.dmem[1] = 0x22;
+    mis.rsp.dmem[2] = 0x33;
+    mis.rsp.dmem[3] = 0x44;
+    mis.rsp.dmem[4] = 0x55;
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&mis, &.{0x8C010001}));
+    try std.testing.expectEqual(@as(u32, 0x22334455), mis.rsp.r[1]);
+}
+
+fn vuWord(funct: u32, element: u32, vt: u32, vs: u32, vd: u32) u32 {
+    return (0x12 << 26) | (1 << 25) | ((element & 15) << 21) | ((vt & 31) << 16) | ((vs & 31) << 11) | ((vd & 31) << 6) | (funct & 63);
+}
+
+test "six vector opcodes pack one eight-lane result" {
+    var m = try fresh();
+    defer m.deinit();
+    var gpr: [32]u32 = @splat(0);
+    m.rsp.vu.v[8].lane = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    m.rsp.vu.v[9].lane = .{ 1, 0, 3, 0, 5, 0, 7, 0 };
+    const run = struct {
+        fn go(machine: *machine_mod.Machine, regs: *[32]u32, word: u32) !void {
+            try std.testing.expect(!machine.rsp.vu.exec(&machine.rsp.dmem, regs, word));
+        }
+    }.go;
+    try run(&m, &gpr, vuWord(0x28, 0, 9, 8, 2));
+    try run(&m, &gpr, vuWord(0x2C, 0, 8, 2, 4));
+    try run(&m, &gpr, vuWord(0x10, 0, 4, 4, 5));
+    try run(&m, &gpr, vuWord(0x33, 9, 5, 0, 5));
+    try run(&m, &gpr, vuWord(0x21, 0, 5, 5, 0));
+    try run(&m, &gpr, vuWord(0x27, 0, 9, 5, 7));
+    const lanes = [_]u16{ 4, 4, 0, 8, 0, 12, 0, 16 };
+    try std.testing.expectEqualSlices(u16, &lanes, &m.rsp.vu.v[7].lane);
+
+    var stopped = try fresh();
+    defer stopped.deinit();
+    var idle: [32]u32 = @splat(0);
+    try std.testing.expect(stopped.rsp.vu.exec(&stopped.rsp.dmem, &idle, vuWord(0x12, 0, 0, 0, 1)));
+    try std.testing.expectEqual(@as(u16, 0), stopped.rsp.vu.v[1].lane[0]);
+}
+
+fn lwc(kind: u32, vt: u32, element: u32, imm: u32) u32 {
+    return (0x32 << 26) | ((vt & 31) << 16) | ((kind & 31) << 11) | ((element & 15) << 7) | (imm & 0x7F);
+}
+
+fn swc(kind: u32, vt: u32, element: u32, imm: u32) u32 {
+    return (0x3A << 26) | ((vt & 31) << 16) | ((kind & 31) << 11) | ((element & 15) << 7) | (imm & 0x7F);
+}
+
+fn cop2(which: u32, dest: u32, vs: u32, element: u32) u32 {
+    return (0x12 << 26) | ((which & 31) << 21) | ((dest & 31) << 16) | ((vs & 31) << 11) | ((element & 15) << 7);
+}
+
+fn runVu(m: *machine_mod.Machine, gpr: *[32]u32, word: u32) !void {
+    try std.testing.expect(!m.rsp.vu.exec(&m.rsp.dmem, gpr, word));
+}
+
+test "a byte load fills the high half of lane 0" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.dmem[0] = 0xAB;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, lwc(0, 1, 0, 0));
+    try std.testing.expectEqual(@as(u16, 0xAB00), m.rsp.vu.v[1].lane[0]);
+}
+
+test "a half load fills lane 0" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.dmem[0] = 0x12;
+    m.rsp.dmem[1] = 0x34;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, lwc(1, 1, 0, 0));
+    try std.testing.expectEqual(@as(u16, 0x1234), m.rsp.vu.v[1].lane[0]);
+}
+
+test "a long load fills two lanes" {
+    var m = try fresh();
+    defer m.deinit();
+    const bytes = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    @memcpy(m.rsp.dmem[0..4], &bytes);
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, lwc(2, 1, 0, 0));
+    try std.testing.expectEqual(@as(u16, 0x1122), m.rsp.vu.v[1].lane[0]);
+    try std.testing.expectEqual(@as(u16, 0x3344), m.rsp.vu.v[1].lane[1]);
+}
+
+test "a double load fills four lanes" {
+    var m = try fresh();
+    defer m.deinit();
+    const bytes = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    @memcpy(m.rsp.dmem[0..8], &bytes);
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, lwc(3, 1, 0, 0));
+    try std.testing.expectEqual(@as(u16, 0x0102), m.rsp.vu.v[1].lane[0]);
+    try std.testing.expectEqual(@as(u16, 0x0708), m.rsp.vu.v[1].lane[3]);
+}
+
+test "a quad load fills eight lanes" {
+    var m = try fresh();
+    defer m.deinit();
+    for (0..16) |index| m.rsp.dmem[index] = @intCast(index + 1);
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, lwc(4, 1, 0, 0));
+    try std.testing.expectEqual(@as(u16, 0x0102), m.rsp.vu.v[1].lane[0]);
+    try std.testing.expectEqual(@as(u16, 0x0F10), m.rsp.vu.v[1].lane[7]);
+    var again = try fresh();
+    defer again.deinit();
+    for (0..16) |index| again.rsp.dmem[index] = @intCast(index + 1);
+    var regs: [32]u32 = @splat(0);
+    try runVu(&again, &regs, lwc(4, 1, 0, 0));
+    try std.testing.expectEqualSlices(u16, &m.rsp.vu.v[1].lane, &again.rsp.vu.v[1].lane);
+}
+
+test "a quad store writes the eight lanes" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.v[1].lane = .{ 0x0102, 0x0304, 0x0506, 0x0708, 0x090A, 0x0B0C, 0x0D0E, 0x0F10 };
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, swc(4, 1, 0, 0));
+    try std.testing.expectEqual(@as(u8, 0x01), m.rsp.dmem[0]);
+    try std.testing.expectEqual(@as(u8, 0x10), m.rsp.dmem[15]);
+}
+
+test "a byte store writes the high half of lane 0" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.v[1].lane[0] = 0xAB00;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, swc(0, 1, 0, 0));
+    try std.testing.expectEqual(@as(u8, 0xAB), m.rsp.dmem[0]);
+}
+
+test "a half store writes lane 0" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.v[1].lane[0] = 0x1234;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, swc(1, 1, 0, 0));
+    try std.testing.expectEqual(@as(u8, 0x12), m.rsp.dmem[0]);
+    try std.testing.expectEqual(@as(u8, 0x34), m.rsp.dmem[1]);
+}
+
+test "a vector no-op leaves the lane" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.v[1].lane[0] = 0x1111;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, vuWord(0x37, 0, 0, 0, 1));
+    try std.testing.expectEqual(@as(u16, 0x1111), m.rsp.vu.v[1].lane[0]);
+}
+
+test "a move from the vector sign-extends the lane" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.v[2].lane[0] = 0xFF80;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, cop2(0, 1, 2, 0));
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF80), gpr[1]);
+}
+
+test "a move to the vector writes lane 0" {
+    var m = try fresh();
+    defer m.deinit();
+    var gpr: [32]u32 = @splat(0);
+    gpr[1] = 0x1234;
+    try runVu(&m, &gpr, cop2(4, 1, 2, 0));
+    try std.testing.expectEqual(@as(u16, 0x1234), m.rsp.vu.v[2].lane[0]);
+}
+
+test "control flags pack and unpack one halfword" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.vcol[0] = 1;
+    m.rsp.vu.vcoh[1] = 1;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, cop2(2, 1, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0x201), gpr[1]);
+
+    var put = try fresh();
+    defer put.deinit();
+    var regs: [32]u32 = @splat(0);
+    regs[1] = 0x0101;
+    try runVu(&put, &regs, cop2(6, 1, 1, 0));
+    try std.testing.expectEqual(@as(u16, 1), put.rsp.vu.vccl[0]);
+    try std.testing.expectEqual(@as(u16, 1), put.rsp.vu.vcch[0]);
+    try std.testing.expectEqual(@as(u16, 0), put.rsp.vu.vccl[1]);
+}
+
+test "reciprocal of one is the pinned lane" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.v[1].lane[0] = 1;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, vuWord(0x30, 0, 1, 0, 2));
+    try std.testing.expectEqual(@as(u16, 0xC000), m.rsp.vu.v[2].lane[0]);
+    try std.testing.expectEqual(@as(u16, 0x7FFF), m.rsp.vu.divout);
+    try runVu(&m, &gpr, vuWord(0x32, 0, 1, 1, 3));
+    try std.testing.expectEqual(@as(u16, 0x7FFF), m.rsp.vu.v[3].lane[1]);
+}
+
+test "reciprocal square root of one is the pinned lane" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.vu.v[1].lane[0] = 1;
+    var gpr: [32]u32 = @splat(0);
+    try runVu(&m, &gpr, vuWord(0x34, 0, 1, 0, 2));
+    try std.testing.expectEqual(@as(u16, 0xC000), m.rsp.vu.v[2].lane[0]);
+    try std.testing.expectEqual(@as(u16, 0x7FFF), m.rsp.vu.divout);
+}
+
+test "a skipped dma row leaves the gap" {
+    var m = try fresh();
+    defer m.deinit();
+    @memset(m.rsp.dmem[0..8], 0x11);
+    @memset(m.rsp.dmem[8..16], 0x22);
+    @memset(m.rdram[8..16], 0x5E);
+    try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x00, 0, m.rdram, &m.mi));
+    try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x04, 0, m.rdram, &m.mi));
+    try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x0C, 0x00801000, m.rdram, &m.mi));
+    try std.testing.expect(std.mem.allEqual(u8, m.rdram[0..8], 0x11));
+    try std.testing.expect(std.mem.allEqual(u8, m.rdram[8..16], 0x5E));
+    try std.testing.expect(std.mem.allEqual(u8, m.rdram[16..24], 0x22));
+}
+
+test "a dma row wraps inside data memory" {
+    var m = try fresh();
+    defer m.deinit();
+    for (0..16) |index| m.rdram[index] = @intCast(index + 1);
+    try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x00, 0xFF8, m.rdram, &m.mi));
+    try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x04, 0, m.rdram, &m.mi));
+    try std.testing.expectEqual(Write.ok, m.rsp.writeReg(0x08, 8, m.rdram, &m.mi));
+    try std.testing.expectEqual(@as(u8, 1), m.rsp.dmem[0xFF8]);
+    try std.testing.expectEqual(@as(u8, 8), m.rsp.dmem[0xFFF]);
+    try std.testing.expectEqual(@as(u8, 9), m.rsp.dmem[0]);
+    try std.testing.expectEqual(@as(u8, 16), m.rsp.dmem[7]);
+}
+
+test "a link register is the instruction after the delay slot" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.r[1] = 0x20;
+    const words = [_]u32{
+        encR(1, 0, 31, 0, 9),
+        encI(8, 0, 2, 7),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x0000000D,
+    };
+    _ = runRsp(&m, &words);
+    try std.testing.expectEqual(@as(u32, 8), m.rsp.r[31]);
+    try std.testing.expectEqual(@as(u32, 7), m.rsp.r[2]);
+    try std.testing.expect(m.rsp.halted);
+    try std.testing.expect(!m.rsp.stopped);
+}
+
+test "a signed half load sign-extends" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rsp.dmem[0] = 0xFF;
+    m.rsp.dmem[1] = 0x80;
+    try std.testing.expectEqual(@as(u32, 1), runRsp(&m, &.{encI(0x21, 0, 1, 0)}));
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF80), m.rsp.r[1]);
 }

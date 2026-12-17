@@ -1,6 +1,8 @@
 const std = @import("std");
 const bus = @import("bus.zig");
 const interpreter = @import("cpu.zig");
+const ai_mod = @import("ai.zig");
+const save_mod = @import("save.zig");
 const pi_mod = @import("pi.zig");
 const si_mod = @import("si.zig");
 const vi_mod = @import("vi.zig");
@@ -17,12 +19,14 @@ pub const Machine = struct {
     cart: []const u8,
     size: u32,
     cpu: interpreter.Cpu = .{},
+    ai: ai_mod.Ai = .{},
     pi: pi_mod.Pi = .{},
     si: si_mod.Si = .{},
     vi: vi_mod.Vi = .{},
     mi: mi_mod.Mi = .{},
     rsp: rsp_mod.Rsp = .{},
     rdp: rdp_mod.Rdp,
+    save: save_mod.Save = .{},
 
     pub fn init(allocator: std.mem.Allocator, cart: []const u8, size: u32) error{ BadSize, OutOfMemory }!Machine {
         if (size != rdram_4mib and size != rdram_8mib) return error.BadSize;
@@ -47,6 +51,13 @@ pub const Machine = struct {
         self.rdp.deinit();
         self.allocator.free(self.rdram);
         self.rdram = &.{};
+    }
+
+    pub fn attachSave(self: *Machine, kind: u8, bytes: []u8) error{ UnknownKind, BadLength }!void {
+        const selected: u8 = if (kind == 0) save_mod.headerByte(self.cart) else kind;
+        const resolved = try save_mod.resolve(selected);
+        if (bytes.len != save_mod.sizeOf(resolved)) return error.BadLength;
+        self.save = .{ .kind = resolved, .bytes = bytes };
     }
 
     pub fn read(self: *Machine, space: bus.Space, address: u64, width: bus.Width) Access {
@@ -84,6 +95,11 @@ pub const Machine = struct {
     }
 
     fn readDevice(self: *Machine, physical: u32, width: bus.Width) ?Access {
+        switch (self.save.load(physical, width.bytes())) {
+            .miss => {},
+            .value => |value| return .{ .value = value },
+            .unmapped => return .{ .fault = .{ .kind = .unmapped, .address = physical } },
+        }
         if (width == .word and physical >= rdp_mod.port_base and physical < rdp_mod.port_end) {
             return .{ .value = self.rdp.readReg((physical - rdp_mod.port_base) & 0x1F) };
         }
@@ -115,7 +131,11 @@ pub const Machine = struct {
             const value = self.vi.read(physical - 0x04400000) orelse return .{ .fault = .{ .kind = .unmapped, .address = physical } };
             return .{ .value = value };
         }
-        if (physical >= 0x04600000 and physical < 0x04600020) {
+        if (width == .word and physical >= 0x04500000 and physical < 0x04500018) {
+            const value = self.ai.read(physical - 0x04500000) orelse return .{ .fault = .{ .kind = .unmapped, .address = physical } };
+            return .{ .value = value };
+        }
+        if (physical >= 0x04600000 and physical < 0x04600034) {
             const value = self.pi.read(physical - 0x04600000) orelse return .{ .fault = .{ .kind = .unmapped, .address = physical } };
             return .{ .value = value };
         }
@@ -132,6 +152,11 @@ pub const Machine = struct {
     }
 
     fn writeDevice(self: *Machine, physical: u32, width: bus.Width, value: u64) Claim {
+        switch (self.save.store(physical, width.bytes(), value)) {
+            .miss => {},
+            .ok => return .ok,
+            .unmapped => return .{ .fault = .{ .kind = .unmapped, .address = physical } },
+        }
         if (width == .word and physical >= rdp_mod.port_base and physical < rdp_mod.port_end) {
             self.rdp.writeReg((physical - rdp_mod.port_base) & 0x1F, @truncate(value), self.rdram, &self.rsp.dmem, &self.mi) catch {
                 self.cpu.stopped = true;
@@ -173,7 +198,7 @@ pub const Machine = struct {
             if (physical >= 0x1FC007C0 and @as(u64, physical) + width.bytes() <= 0x1FC00800) {
                 const at = physical - 0x1FC007C0;
                 writeInt(self.si.ram[at..][0..width.bytes()], value);
-                if (at + width.bytes() > 63) si_mod.runJoybus(&self.si.ram, &self.si.ports);
+                if (at + width.bytes() > 63) si_mod.runJoybus(&self.si.ram, &self.si.ports, &self.save);
                 return .ok;
             }
             if (physical >= 0x1FC00000 and physical < 0x1FC007C0) return .{ .fault = .{ .kind = .read_only, .address = physical } };
@@ -192,15 +217,28 @@ pub const Machine = struct {
             }
             return .ok;
         }
-        if (physical >= 0x04600000 and physical < 0x04600020) {
-            if (!self.pi.write(physical - 0x04600000, @truncate(value), self.rdram, self.cart)) {
+        if (physical >= 0x04500000 and physical < 0x04500018) {
+            switch (self.ai.write(physical - 0x04500000, @truncate(value), self.rdram)) {
+                .ok => {
+                    self.noteFinish();
+                    return .ok;
+                },
+                .absent => return .{ .fault = .{ .kind = .unmapped, .address = physical } },
+                .denied => {
+                    self.cpu.stopped = true;
+                    return .{ .fault = .{ .kind = .denied, .address = physical } };
+                },
+            }
+        }
+        if (physical >= 0x04600000 and physical < 0x04600034) {
+            if (!self.pi.write(physical - 0x04600000, @truncate(value), self.rdram, self.cart, &self.save)) {
                 return .{ .fault = .{ .kind = .unmapped, .address = physical } };
             }
             self.noteFinish();
             return .ok;
         }
         if (physical >= 0x04800000 and physical < 0x04800020) {
-            if (!self.si.writeReg(physical - 0x04800000, @truncate(value), self.rdram)) {
+            if (!self.si.writeReg(physical - 0x04800000, @truncate(value), self.rdram, &self.save)) {
                 return .{ .fault = .{ .kind = .unmapped, .address = physical } };
             }
             self.noteFinish();
@@ -210,16 +248,22 @@ pub const Machine = struct {
         if (physical >= 0x1FC007C0 and physical + 4 <= 0x1FC00800) {
             const at = physical - 0x1FC007C0;
             writeInt(self.si.ram[at..][0..4], value);
-            if (at + 4 > 63) si_mod.runJoybus(&self.si.ram, &self.si.ports);
+            if (at + 4 > 63) si_mod.runJoybus(&self.si.ram, &self.si.ports, &self.save);
             return .ok;
         }
         return .unclaimed;
     }
 
+    pub fn retirePi(self: *Machine) void {
+        if (self.pi.retire()) self.noteFinish();
+    }
+
     fn noteFinish(self: *Machine) void {
         const si_bit: u32 = 1 << 1;
+        const ai_bit: u32 = 1 << 2;
         const pi_bit: u32 = 1 << 4;
         if (self.si.status & (1 << 12) != 0) self.mi.pending |= si_bit else self.mi.pending &= ~si_bit;
+        if (self.ai.interrupt) self.mi.pending |= ai_bit else self.mi.pending &= ~ai_bit;
         if (self.pi.status & 8 != 0) self.mi.pending |= pi_bit else self.mi.pending &= ~pi_bit;
         self.mi.sync(&self.cpu.cop0);
     }
@@ -258,7 +302,7 @@ fn writeInt(bytes: []u8, value: u64) void {
 }
 
 fn fixture() [64]u8 {
-    var bytes = [_]u8{0} ** 64;
+    var bytes: [64]u8 = @splat(0);
     std.mem.writeInt(u32, bytes[0..4], 0x80371240, .big);
     std.mem.writeInt(u32, bytes[4..8], 0x0000000F, .big);
     std.mem.writeInt(u32, bytes[8..12], 0x80000400, .big);
@@ -379,6 +423,38 @@ test "an unknown address is named and writes nothing" {
     }
 }
 
+test "the video interrupt stays until the line register is written" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    try std.testing.expect(machine.write(.physical, 0x0430000C, .word, 1 << 7) == null);
+    try std.testing.expect(machine.write(.physical, 0x0440000C, .word, 2) == null);
+    machine.vi.line = 2;
+    machine.vi.publish(&machine.mi, &machine.cpu.cop0);
+    try std.testing.expect(machine.mi.pending & mi_mod.Mi.vi_bit != 0);
+    machine.vi.line = 3;
+    machine.vi.publish(&machine.mi, &machine.cpu.cop0);
+    try std.testing.expect(machine.mi.pending & mi_mod.Mi.vi_bit != 0);
+    try std.testing.expect(machine.cpu.cop0.cause & (1 << 10) != 0);
+    switch (machine.read(.physical, 0x04300008, .word)) {
+        .value => |pending| try std.testing.expect(pending & mi_mod.Mi.vi_bit != 0),
+        .fault => return error.UnexpectedValue,
+    }
+    switch (machine.read(.physical, 0x04400010, .word)) {
+        .value => |line| try std.testing.expectEqual(@as(u64, 3), line),
+        .fault => return error.UnexpectedValue,
+    }
+    try std.testing.expect(machine.write(.physical, 0x04400010, .word, 0) == null);
+    try std.testing.expectEqual(@as(u32, 3), machine.vi.line);
+    switch (machine.read(.physical, 0x04400010, .word)) {
+        .value => |line| try std.testing.expectEqual(@as(u64, 3), line),
+        .fault => return error.UnexpectedValue,
+    }
+    try std.testing.expect(machine.mi.pending & mi_mod.Mi.vi_bit == 0);
+    try std.testing.expect(machine.cpu.cop0.cause & (1 << 10) == 0);
+}
+
 test "clearing a finish bit clears that interrupt" {
     const allocator = std.testing.allocator;
     const cart = fixture();
@@ -388,6 +464,9 @@ test "clearing a finish bit clears that interrupt" {
     try std.testing.expect(machine.write(.physical, 0x04600000, .word, 0) == null);
     try std.testing.expect(machine.write(.physical, 0x04600004, .word, 0x10000000) == null);
     try std.testing.expect(machine.write(.physical, 0x0460000C, .word, 31) == null);
+    try std.testing.expect(machine.pi.status & 1 != 0);
+    try std.testing.expect(machine.mi.pending & (1 << 4) == 0);
+    finishPi(&machine);
     try std.testing.expect(machine.mi.pending & (1 << 4) != 0);
     try std.testing.expect(machine.cpu.cop0.cause & (1 << 10) != 0);
     try std.testing.expect(machine.write(.physical, 0x04600010, .word, 2) == null);
@@ -402,4 +481,279 @@ test "clearing a finish bit clears that interrupt" {
     try std.testing.expect(machine.write(.physical, 0x04800018, .word, 1 << 12) == null);
     try std.testing.expect(machine.si.status & (1 << 12) == 0);
     try std.testing.expect(machine.mi.pending & (1 << 1) == 0);
+
+    try std.testing.expect(machine.write(.physical, 0x04800004, .word, 0) == null);
+    try std.testing.expect(machine.mi.pending & (1 << 1) != 0);
+    try std.testing.expect(machine.write(.physical, 0x04800018, .word, 0) == null);
+    try std.testing.expect(machine.si.status & (1 << 12) == 0);
+    try std.testing.expect(machine.mi.pending & (1 << 1) == 0);
+}
+
+test "an audio length write returns the samples and sets the interrupt" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    var samples: [128]u8 = @splat(0xFF);
+    machine.ai.samples = &samples;
+    for (0..128) |index| machine.rdram[index] = @intCast(index);
+
+    try std.testing.expect(machine.write(.physical, 0x0430000C, .word, 1 << 5) == null);
+    try std.testing.expect(machine.write(.physical, 0x04500000, .word, 0) == null);
+    try std.testing.expect(machine.write(.physical, 0x04500010, .word, 1103) == null);
+    try std.testing.expect(machine.write(.physical, 0x04500014, .word, 15) == null);
+    try std.testing.expect(machine.write(.physical, 0x04500008, .word, 1) == null);
+    try std.testing.expect(machine.write(.physical, 0x04500004, .word, 128) == null);
+
+    try std.testing.expectEqualSlices(u8, machine.rdram[0..128], &samples);
+    try std.testing.expectEqual(@as(usize, 128), machine.ai.used);
+    try std.testing.expectEqual(@as(u32, 1103), machine.ai.period);
+    try std.testing.expectEqual(@as(u32, 15), machine.ai.bit_period);
+    try std.testing.expectEqual(@as(u64, 0), machine.cpu.cop0.count);
+    switch (machine.read(.physical, 0x04500004, .word)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0), value),
+        .fault => return error.UnexpectedFault,
+    }
+    switch (machine.read(.physical, 0x04500010, .word)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0), value),
+        .fault => return error.UnexpectedFault,
+    }
+    switch (machine.read(.physical, 0x0450000C, .word)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0x03100000), value),
+        .fault => return error.UnexpectedFault,
+    }
+    try std.testing.expect(machine.mi.pending & (1 << 2) != 0);
+    try std.testing.expect(machine.cpu.cop0.cause & (1 << 10) != 0);
+
+    try std.testing.expect(machine.write(.physical, 0x0450000C, .word, 0) == null);
+    try std.testing.expect(machine.mi.pending & (1 << 2) == 0);
+    try std.testing.expect(machine.cpu.cop0.cause & (1 << 10) == 0);
+    try std.testing.expectEqualSlices(u8, machine.rdram[0..128], &samples);
+
+    const past = machine.write(.physical, 0x04500000, .word, 0x3FFF00);
+    try std.testing.expect(past == null);
+    const stopped = machine.write(.physical, 0x04500004, .word, 0x200);
+    try std.testing.expect(stopped != null and stopped.?.kind == .denied);
+    try std.testing.expect(machine.cpu.stopped);
+    try std.testing.expectEqual(@as(usize, 128), machine.ai.used);
+    try std.testing.expectEqualSlices(u8, machine.rdram[0..128], &samples);
+    try std.testing.expect(machine.mi.pending & (1 << 2) == 0);
+}
+
+test "one byte of each save kind reads back and an unknown kind changes nothing" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    const missed = machine.write(.physical, save_mod.sram_base, .byte, 0xA5);
+    try std.testing.expect(missed != null and missed.?.kind == .unmapped);
+
+    var junk: [4]u8 = @splat(0x11);
+    try std.testing.expectError(error.UnknownKind, machine.attachSave(4, &junk));
+    try std.testing.expectEqual(@as(u8, 0x11), junk[0]);
+    try std.testing.expectError(error.BadLength, machine.attachSave(2, &junk));
+    try std.testing.expectEqual(@as(u8, 0x11), junk[0]);
+    const still = machine.write(.physical, save_mod.sram_base, .byte, 0xA5);
+    try std.testing.expect(still != null and still.?.kind == .unmapped);
+
+    var eeprom: [save_mod.eeprom_len]u8 = @splat(0x11);
+    try machine.attachSave(1, &eeprom);
+    const write_frame = [_]u8{ 10, 1, 0x05, 0, 0xA5, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE };
+    for (write_frame, 0..) |byte, index| {
+        try std.testing.expect(machine.write(.physical, 0x1FC007C0 + index, .byte, byte) == null);
+    }
+    try std.testing.expect(machine.write(.physical, 0x1FC007FF, .byte, 1) == null);
+    try std.testing.expectEqual(@as(u8, 0xA5), eeprom[0]);
+    try std.testing.expectEqual(@as(u8, 0), eeprom[1]);
+    try std.testing.expectEqual(@as(u8, 0x11), eeprom[8]);
+    try std.testing.expectEqual(@as(u8, 0), machine.si.ram[63]);
+    const read_frame = [_]u8{ 2, 8, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE };
+    for (read_frame, 0..) |byte, index| {
+        try std.testing.expect(machine.write(.physical, 0x1FC007C0 + index, .byte, byte) == null);
+    }
+    try std.testing.expect(machine.write(.physical, 0x1FC007FF, .byte, 1) == null);
+    try std.testing.expectEqual(@as(u8, 0xA5), machine.si.ram[4]);
+    try std.testing.expectEqual(@as(u64, 0), machine.cpu.cop0.count);
+
+    const sram = try allocator.alloc(u8, save_mod.sram_len);
+    defer allocator.free(sram);
+    @memset(sram, 0x11);
+    try machine.attachSave(2, sram);
+    try std.testing.expect(machine.write(.physical, save_mod.sram_base, .byte, 0xA5) == null);
+    switch (machine.read(.physical, save_mod.sram_base, .byte)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0xA5), value),
+        .fault => return error.UnexpectedFault,
+    }
+    try std.testing.expectEqual(@as(u8, 0x11), sram[1]);
+    var again = try Machine.init(allocator, &cart, rdram_4mib);
+    defer again.deinit();
+    try again.attachSave(2, sram);
+    switch (again.read(.physical, save_mod.sram_base, .byte)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0xA5), value),
+        .fault => return error.UnexpectedFault,
+    }
+
+    var header = fixture();
+    header[save_mod.header_at] = 2;
+    var named = try Machine.init(allocator, &header, rdram_4mib);
+    defer named.deinit();
+    @memset(sram, 0);
+    try named.attachSave(0, sram);
+    try std.testing.expect(named.write(.physical, save_mod.sram_base, .byte, 0xA5) == null);
+    switch (named.read(.physical, save_mod.sram_base, .byte)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0xA5), value),
+        .fault => return error.UnexpectedFault,
+    }
+
+    const flash = try allocator.alloc(u8, save_mod.flash_len);
+    defer allocator.free(flash);
+    @memset(flash, 0x11);
+    try machine.attachSave(3, flash);
+    try std.testing.expect(machine.write(.physical, save_mod.flash_base, .byte, 0xA5) == null);
+    try std.testing.expectEqual(@as(u8, 0x11), flash[0]);
+    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xA5000000) == null);
+    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xB4000000) == null);
+    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xF0000000) == null);
+    switch (machine.read(.physical, save_mod.flash_base, .byte)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0xA5), value),
+        .fault => return error.UnexpectedFault,
+    }
+    try std.testing.expectEqual(@as(u8, 0), flash[1]);
+    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xE1000000) == null);
+    switch (machine.read(.physical, save_mod.flash_base, .word)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, save_mod.status_word), value),
+        .fault => return error.UnexpectedFault,
+    }
+    try std.testing.expectEqual(@as(u8, 0xA5), flash[0]);
+}
+
+fn finishPi(machine: *Machine) void {
+    var left: u32 = pi_mod.Pi.completion;
+    while (left > 0) : (left -= 1) machine.retirePi();
+}
+
+fn readWord(machine: *Machine, addr: u32) !u64 {
+    return switch (machine.read(.physical, addr, .word)) {
+        .value => |value| value,
+        .fault => error.UnexpectedFault,
+    };
+}
+
+test "domain timing words read back and the next word stays unmapped" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    try std.testing.expect(machine.write(.physical, 0x04600014, .word, 0x40) == null);
+    try std.testing.expect(machine.write(.physical, 0x04600020, .word, 0x12) == null);
+    try std.testing.expectEqual(@as(u64, 0x40), try readWord(&machine, 0x04600014));
+    try std.testing.expectEqual(@as(u64, 0x12), try readWord(&machine, 0x04600020));
+    try std.testing.expect(machine.write(.physical, 0x04600024, .word, 1) == null);
+    try std.testing.expect(machine.write(.physical, 0x04600028, .word, 2) == null);
+    try std.testing.expect(machine.write(.physical, 0x0460002C, .word, 3) == null);
+    try std.testing.expect(machine.write(.physical, 0x04600030, .word, 4) == null);
+    try std.testing.expectEqual(@as(u64, 1), try readWord(&machine, 0x04600024));
+    try std.testing.expectEqual(@as(u64, 2), try readWord(&machine, 0x04600028));
+    try std.testing.expectEqual(@as(u64, 3), try readWord(&machine, 0x0460002C));
+    try std.testing.expectEqual(@as(u64, 4), try readWord(&machine, 0x04600030));
+    try std.testing.expectEqual(@as(u64, 0x12), try readWord(&machine, 0x04600020));
+    const past = machine.read(.physical, 0x04600034, .word);
+    try std.testing.expect(past == .fault and past.fault.kind == .unmapped);
+    const unknown = machine.read(.physical, 0x04900000, .word);
+    try std.testing.expect(unknown == .fault and unknown.fault.kind == .unmapped);
+}
+
+test "a reset write clears the error bit and leaves the interrupt" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    machine.rdram[0] = 0x5E;
+    try std.testing.expect(machine.write(.physical, 0x04600000, .word, 4) == null);
+    try std.testing.expect(machine.write(.physical, 0x04600004, .word, 0x10000000) == null);
+    try std.testing.expect(machine.write(.physical, 0x0460000C, .word, 7) == null);
+    try std.testing.expect(machine.pi.status & 4 != 0);
+    try std.testing.expectEqual(@as(u8, 0x5E), machine.rdram[0]);
+    try std.testing.expect(machine.write(.physical, 0x04600010, .word, 1) == null);
+    try std.testing.expect(machine.pi.status & 4 == 0);
+    try std.testing.expect(machine.pi.status & 8 == 0);
+
+    try std.testing.expect(machine.write(.physical, 0x04600000, .word, 0) == null);
+    try std.testing.expect(machine.write(.physical, 0x0460000C, .word, 7) == null);
+    try std.testing.expect(machine.pi.status & 1 != 0);
+    try std.testing.expect(machine.pi.status & 8 == 0);
+    finishPi(&machine);
+    try std.testing.expect(machine.pi.status & 8 != 0);
+    try std.testing.expect(machine.write(.physical, 0x04600010, .word, 1) == null);
+    try std.testing.expect(machine.pi.status & 8 != 0);
+    try std.testing.expect(machine.write(.physical, 0x04600010, .word, 2) == null);
+    try std.testing.expect(machine.pi.status & 8 == 0);
+}
+
+test "sram moves both ways and a rom write copies nothing" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    const sram = try allocator.alloc(u8, save_mod.sram_len);
+    defer allocator.free(sram);
+    @memset(sram, 0);
+    for (0..8) |index| sram[index] = @intCast(index + 1);
+    try machine.attachSave(2, sram);
+    try std.testing.expect(machine.write(.physical, 0x04600000, .word, 0) == null);
+    try std.testing.expect(machine.write(.physical, 0x04600004, .word, save_mod.sram_base) == null);
+    try std.testing.expect(machine.write(.physical, 0x0460000C, .word, 7) == null);
+    try std.testing.expectEqualSlices(u8, sram[0..8], machine.rdram[0..8]);
+    try std.testing.expect(machine.mi.pending & (1 << 4) == 0);
+    finishPi(&machine);
+    try std.testing.expect(machine.mi.pending & (1 << 4) != 0);
+
+    for (0..8) |index| machine.rdram[index] = @intCast(index + 9);
+    try std.testing.expect(machine.write(.physical, 0x04600008, .word, 7) == null);
+    try std.testing.expectEqualSlices(u8, machine.rdram[0..8], sram[0..8]);
+
+    var rom = try Machine.init(allocator, &cart, rdram_4mib);
+    defer rom.deinit();
+    const kept = cart[0];
+    rom.rdram[0] = 0x5E;
+    try std.testing.expect(rom.write(.physical, 0x04600000, .word, 0) == null);
+    try std.testing.expect(rom.write(.physical, 0x04600004, .word, 0x10000000) == null);
+    try std.testing.expect(rom.write(.physical, 0x04600008, .word, 7) == null);
+    try std.testing.expect(rom.pi.status & 4 != 0);
+    try std.testing.expect(rom.pi.status & 8 == 0);
+    try std.testing.expectEqual(@as(u8, 0x5E), rom.rdram[0]);
+    try std.testing.expectEqual(kept, cart[0]);
+}
+
+test "the version word reads back and a write leaves it" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    try std.testing.expectEqual(@as(u64, mi_mod.Mi.version), try readWord(&machine, 0x04300004));
+    try std.testing.expect(machine.write(.physical, 0x04300004, .word, 0xFFFFFFFF) == null);
+    try std.testing.expectEqual(@as(u64, mi_mod.Mi.version), try readWord(&machine, 0x04300004));
+    try std.testing.expectEqual(@as(u32, 0), machine.mi.pending);
+}
+
+test "flash dma reads bytes and a write fills the buffer" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    const flash = try allocator.alloc(u8, save_mod.flash_len);
+    defer allocator.free(flash);
+    @memset(flash, 0x11);
+    for (0..8) |index| flash[index] = @intCast(index + 1);
+    try machine.attachSave(3, flash);
+    try std.testing.expect(machine.write(.physical, 0x04600000, .word, 0) == null);
+    try std.testing.expect(machine.write(.physical, 0x04600004, .word, save_mod.flash_base) == null);
+    try std.testing.expect(machine.write(.physical, 0x0460000C, .word, 7) == null);
+    try std.testing.expectEqualSlices(u8, flash[0..8], machine.rdram[0..8]);
+
+    for (0..8) |index| machine.rdram[index] = 0xA5;
+    try std.testing.expect(machine.write(.physical, 0x04600008, .word, 7) == null);
+    try std.testing.expectEqual(@as(u8, 0xA5), machine.save.buffer[0]);
+    try std.testing.expectEqual(@as(u8, 0xA5), machine.save.buffer[7]);
+    try std.testing.expectEqual(@as(u8, 1), flash[0]);
 }

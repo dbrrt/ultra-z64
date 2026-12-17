@@ -9,6 +9,8 @@ pub const cpu = @import("cpu.zig");
 pub const cop0 = @import("cop0.zig");
 pub const cop1 = @import("cop1.zig");
 pub const boot = @import("boot.zig");
+pub const ai = @import("ai.zig");
+pub const save = @import("save.zig");
 pub const pi = @import("pi.zig");
 pub const si = @import("si.zig");
 pub const vi = @import("vi.zig");
@@ -40,6 +42,8 @@ test {
     _ = cop0;
     _ = cop1;
     _ = boot;
+    _ = ai;
+    _ = save;
     _ = pi;
     _ = si;
     _ = vi;

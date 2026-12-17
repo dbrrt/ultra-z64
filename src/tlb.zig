@@ -13,7 +13,7 @@ pub const Look = union(enum) {
 };
 
 pub const Tlb = struct {
-    entries: [32]Slot = [_]Slot{.{}} ** 32,
+    entries: [32]Slot = @splat(.{}),
 
     const Slot = struct {
         present: bool = false,

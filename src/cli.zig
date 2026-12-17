@@ -61,10 +61,21 @@ fn run(
     return 0;
 }
 
+const Budget = struct { frames: ?u32, instructions: ?u32 };
+
+/// A window that was not given an instruction count keeps running. A full field is 781200 retired instructions, so the two-million default would stop during the third blank.
+fn runBudget(show_window: bool, frames: ?u32, instructions: ?u32) Budget {
+    var blanks = frames;
+    var budget = instructions;
+    if (budget == null and !show_window) budget = 2_000_000;
+    if (show_window and blanks == null) blanks = std.math.maxInt(u32);
+    return .{ .frames = blanks, .instructions = budget };
+}
+
 fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) u8 {
     if (args.len < 3) return errorLine(stderr, "missing path");
     var frames: ?u32 = null;
-    var instructions: ?u32 = 2_000_000;
+    var instructions: ?u32 = null;
     var out_path: ?[]const u8 = null;
     var show_window = false;
     var identity: u32 = 0;
@@ -102,8 +113,11 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stde
                 return errorLine(stderr, "bad video standard");
         } else return errorLine(stderr, "unknown option");
     }
-    if (frames == null and instructions == null) return errorLine(stderr, "missing budget");
+    const budget = runBudget(show_window, frames, instructions);
+    if (budget.frames == null and budget.instructions == null) return errorLine(stderr, "missing budget");
     if (out_path == null and !show_window) return errorLine(stderr, "missing --out or --window");
+    frames = budget.frames;
+    instructions = budget.instructions;
 
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(ultra64.default_limit + 1)) catch |err| {
         const message = if (err == error.StreamTooLong) "image exceeds limit" else "cannot read file";
@@ -112,12 +126,41 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stde
     defer gpa.free(bytes);
     var image = ultra64.restore(gpa, bytes, ultra64.default_limit) catch return errorLine(stderr, "rejected image");
     defer image.deinit(gpa);
-    var frame = ultra64.run.launch(gpa, image.bytes, identity, video, memory, frames, instructions) catch {
-        return errorLine(stderr, "run failed");
-    };
+    var gate = Live{};
+    var frame = if (show_window)
+        ultra64.run.watch(gpa, image.bytes, identity, video, memory, frames, instructions, gate.host()) catch {
+            return errorLine(stderr, "run failed");
+        }
+    else
+        ultra64.run.launch(gpa, image.bytes, identity, video, memory, frames, instructions) catch {
+            return errorLine(stderr, "run failed");
+        };
     defer frame.deinit(gpa);
-    return emitFrame(io, gpa, frame, out_path, show_window, stderr);
+    if (gate.unsupported) return errorLine(stderr, window.unsupported_line);
+    return emitFrame(io, gpa, frame, out_path, false, stderr);
 }
+
+const Live = struct {
+    unsupported: bool = false,
+    opened: bool = false,
+
+    fn host(self: *Live) ultra64.run.Host {
+        return .{ .ptr = self, .show = show, .pad = pad };
+    }
+
+    fn show(ptr: *anyopaque, pixels: []const ultra64.run.Rgba, width: u32, height: u32) bool {
+        const live: *Live = @ptrCast(@alignCast(ptr));
+        const view = std.mem.bytesAsSlice(window.Pixel, std.mem.sliceAsBytes(pixels));
+        const ok = window.showLive(view, width, height);
+        if (ok) live.opened = true else live.unsupported = !live.opened;
+        return ok;
+    }
+
+    fn pad(_: *anyopaque) ultra64.run.Pad {
+        const held = window.livePad();
+        return .{ .buttons = held.buttons, .x = held.x, .y = held.y };
+    }
+};
 
 fn demoCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) u8 {
     var frames: ?u32 = 1;
@@ -172,7 +215,7 @@ fn emitFrame(
         const view = gpa.alloc(window.Pixel, frame.pixels.len) catch return errorLine(stderr, "error");
         defer gpa.free(view);
         for (frame.pixels, view) |src, *dst| dst.* = .{ .r = src.r, .g = src.g, .b = src.b, .a = src.a };
-        window.open(view, frame.width, frame.height) catch return errorLine(stderr, "cannot open a window");
+        window.open(view, frame.width, frame.height) catch return errorLine(stderr, window.unsupported_line);
     }
     return 0;
 }
@@ -201,7 +244,7 @@ fn exePath() []const u8 {
 test "header command prints the big-endian fixture" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var bytes = [_]u8{0} ** 64;
+    var bytes: [64]u8 = @splat(0);
     std.mem.writeInt(u32, bytes[0..4], 0x80371240, .big);
     std.mem.writeInt(u32, bytes[4..8], 0x0000000F, .big);
     std.mem.writeInt(u32, bytes[8..12], 0x80000400, .big);
@@ -236,7 +279,7 @@ test "header command prints the big-endian fixture" {
         \\order: big
         \\bytes: 64
         \\
-    , .{"HOMEBREW" ++ (" " ** 12)});
+    , .{"HOMEBREW" ++ "            "});
     try std.testing.expectEqualStrings(expected, result.stdout);
     try std.testing.expectEqualStrings("", result.stderr);
 }
@@ -261,4 +304,44 @@ test "demo writes the rectangle" {
     try std.testing.expect(std.mem.startsWith(u8, ppm, "P6\n8 8\n255\n"));
     try std.testing.expectEqual(@as(u8, 255), ppm[ppm.len - 192]);
     try std.testing.expectEqual(@as(u8, 0), ppm[ppm.len - 191]);
+}
+
+test "the window shows the rectangle pixels and does not open an empty frame" {
+    const allocator = std.testing.allocator;
+    const image = try ultra64.run.rectangleImage(allocator);
+    defer allocator.free(image);
+    var frame = try ultra64.run.launch(allocator, image, 0, .ntsc, ultra64.machine.rdram_4mib, 1, 10_000);
+    defer frame.deinit(allocator);
+    const view = try allocator.alloc(window.Pixel, frame.pixels.len);
+    defer allocator.free(view);
+    for (frame.pixels, view) |src, *dst| dst.* = .{ .r = src.r, .g = src.g, .b = src.b, .a = src.a };
+
+    const size = window.shownSize(frame.width, frame.height);
+    try std.testing.expectEqual(@as(u32, 640), size.width);
+    try std.testing.expectEqual(@as(u32, 640), size.height);
+    const red = window.shownPixel(view, frame.width, 0, 0);
+    try std.testing.expectEqual(@as(u8, 255), red.r);
+    try std.testing.expectEqual(@as(u8, 0), red.g);
+    try std.testing.expectEqual(@as(u8, 0), red.b);
+    const still = window.shownPixel(view, frame.width, 79, 0);
+    try std.testing.expectEqual(@as(u8, 255), still.r);
+    const green = window.shownPixel(view, frame.width, 0, 80);
+    try std.testing.expectEqual(@as(u8, 0), green.r);
+    try std.testing.expectEqual(@as(u8, 255), green.g);
+    try std.testing.expectError(error.Empty, window.open(view, 0, 0));
+    try std.testing.expectEqualStrings("cannot open a window", window.unsupported_line);
+    if (@import("builtin").os.tag != .macos) {
+        try std.testing.expectError(error.Unsupported, window.open(view, frame.width, frame.height));
+    }
+}
+
+test "a window run is not cut off after two blanks" {
+    const open = runBudget(true, null, null);
+    try std.testing.expect(open.instructions == null);
+    try std.testing.expect(open.frames.? > 2);
+    const filed = runBudget(false, 1, null);
+    try std.testing.expectEqual(@as(?u32, 2_000_000), filed.instructions);
+    const counted = runBudget(true, 80, null);
+    try std.testing.expectEqual(@as(?u32, 80), counted.frames);
+    try std.testing.expect(counted.instructions == null);
 }

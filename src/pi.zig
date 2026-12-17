@@ -1,4 +1,7 @@
 //! PI DMA. Length registers hold the count minus one. The copy finishes before the write returns.
+//! Domain timing words store. SRAM and Flash move through the caller's save. ROM stays read-only.
+
+const save_mod = @import("save.zig");
 
 const cart_base: u32 = 0x10000000;
 
@@ -9,6 +12,15 @@ pub const Pi = struct {
     latency: u32 = 0,
     pulse: u32 = 0,
     page: u32 = 0,
+    release: u32 = 0,
+    dom2_latency: u32 = 0,
+    dom2_pulse: u32 = 0,
+    dom2_page: u32 = 0,
+    dom2_release: u32 = 0,
+    /// Retired instructions left before busy clears and the interrupt is raised.
+    remain: u32 = 0,
+
+    pub const completion: u32 = 256;
 
     pub fn read(self: *const Pi, offset: u32) ?u32 {
         return switch (offset) {
@@ -18,44 +30,97 @@ pub const Pi = struct {
             0x14 => self.latency,
             0x18 => self.pulse,
             0x1C => self.page,
+            0x20 => self.release,
+            0x24 => self.dom2_latency,
+            0x28 => self.dom2_pulse,
+            0x2C => self.dom2_page,
+            0x30 => self.dom2_release,
             else => null,
         };
     }
 
-    pub fn write(self: *Pi, offset: u32, value: u32, rdram: []u8, cart: []const u8) bool {
+    pub fn write(self: *Pi, offset: u32, value: u32, rdram: []u8, cart: []const u8, save: *save_mod.Save) bool {
         switch (offset) {
             0x00 => self.dram = value,
             0x04 => self.cart = value,
-            0x08, 0x0C => self.transfer(value, offset == 0x0C, rdram, cart),
-            0x10 => if (value & 2 != 0) {
-                self.status &= ~@as(u32, 8);
+            0x08, 0x0C => self.transfer(value, offset == 0x0C, rdram, cart, save),
+            0x10 => {
+                if (value & 1 != 0) {
+                    self.status &= ~@as(u32, 5);
+                    self.remain = 0;
+                }
+                if (value & 2 != 0) self.status &= ~@as(u32, 8);
             },
             0x14 => self.latency = value,
             0x18 => self.pulse = value,
             0x1C => self.page = value,
+            0x20 => self.release = value,
+            0x24 => self.dom2_latency = value,
+            0x28 => self.dom2_pulse = value,
+            0x2C => self.dom2_page = value,
+            0x30 => self.dom2_release = value,
             else => return false,
         }
         return true;
     }
 
-    fn transfer(self: *Pi, length_reg: u32, to_rdram: bool, rdram: []u8, cart: []const u8) void {
+    fn transfer(self: *Pi, length_reg: u32, to_rdram: bool, rdram: []u8, cart: []const u8, save: *save_mod.Save) void {
         self.status &= ~@as(u32, 4);
         const len: u32 = (length_reg & 0xFFFFFF) + 1;
         const dram = cpuToPhysical(self.dram);
         const cart_addr = cpuToPhysical(self.cart);
-        if (dram & 7 != 0 or cart_addr & 1 != 0 or !to_rdram or cart_addr < cart_base) {
+        if (dram & 7 != 0 or cart_addr & 1 != 0 or @as(u64, dram) + len > rdram.len) {
             self.status |= 4;
             return;
         }
-        const off = cart_addr - cart_base;
-        if (@as(u64, off) + len > cart.len or @as(u64, dram) + len > rdram.len) {
-            self.status |= 4;
+        if (to_rdram and cart_addr >= cart_base) {
+            const off = cart_addr - cart_base;
+            if (@as(u64, off) + len > cart.len) {
+                self.status |= 4;
+                return;
+            }
+            @memcpy(rdram[dram..][0..len], cart[off..][0..len]);
+            self.arm();
             return;
         }
-        @memcpy(rdram[dram..][0..len], cart[off..][0..len]);
+        if (saveMove(save, cart_addr, len)) |off| {
+            const n: usize = len;
+            if (to_rdram) {
+                @memcpy(rdram[dram..][0..n], save.bytes[off..][0..n]);
+            } else if (save.kind == .sram) {
+                @memcpy(save.bytes[off..][0..n], rdram[dram..][0..n]);
+            } else {
+                var index: u32 = 0;
+                while (index < len) : (index += 1) save.buffer[(off + index) & 127] = rdram[dram + index];
+            }
+            self.arm();
+            return;
+        }
+        self.status |= 4;
+    }
+
+    fn arm(self: *Pi) void {
+        self.status = (self.status & ~@as(u32, 0xD)) | 1;
+        self.remain = completion;
+    }
+
+    pub fn retire(self: *Pi) bool {
+        if (self.remain == 0) return false;
+        self.remain -= 1;
+        if (self.remain != 0) return false;
         self.status = (self.status & ~@as(u32, 1)) | 8;
+        return true;
     }
 };
+
+fn saveMove(save: *const save_mod.Save, cart_addr: u32, len: u32) ?usize {
+    if (save.kind != .sram and save.kind != .flash) return null;
+    const base = save_mod.sram_base;
+    if (cart_addr < base) return null;
+    const off = cart_addr - base;
+    if (@as(u64, off) + len > save.bytes.len) return null;
+    return off;
+}
 
 fn cpuToPhysical(addr: u32) u32 {
     if (addr >= 0x80000000) return addr & 0x1FFFFFFF;
@@ -65,17 +130,22 @@ fn cpuToPhysical(addr: u32) u32 {
 test "a 32-byte cartridge copy matches and a misaligned dram address errors" {
     var cart: [32]u8 = undefined;
     for (&cart, 0..) |*byte, index| byte.* = @intCast(index + 1);
-    var rdram = [_]u8{0} ** 0x1100;
+    var rdram: [0x1100]u8 = @splat(0);
     var pi = Pi{};
+    var save = save_mod.Save{};
     pi.dram = 0x1000;
     pi.cart = cart_base;
-    try stdExpect(pi.write(0x0C, 31, &rdram, &cart));
+    try stdExpect(pi.write(0x0C, 31, &rdram, &cart, &save));
     try stdEqual(cart[0..32], rdram[0x1000..0x1020]);
+    try stdEqualInt(1, pi.status & 0xF);
+    var left: u32 = Pi.completion;
+    while (left > 1) : (left -= 1) try stdExpect(!pi.retire());
+    try stdExpect(pi.retire());
     try stdEqualInt(8, pi.status & 0xF);
 
     const before = rdram[0x1004];
     pi.dram = 0x1004;
-    try stdExpect(pi.write(0x0C, 31, &rdram, &cart));
+    try stdExpect(pi.write(0x0C, 31, &rdram, &cart, &save));
     try stdEqualInt(before, rdram[0x1004]);
     try stdEqualInt(4, pi.status & 4);
 }

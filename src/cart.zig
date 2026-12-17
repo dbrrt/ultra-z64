@@ -125,7 +125,7 @@ fn writeEscaped(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []
 }
 
 fn fixtureBig() [64]u8 {
-    var bytes = [_]u8{0} ** 64;
+    var bytes: [64]u8 = @splat(0);
     std.mem.writeInt(u32, bytes[0..4], 0x80371240, .big);
     std.mem.writeInt(u32, bytes[4..8], 0x0000000F, .big);
     std.mem.writeInt(u32, bytes[8..12], 0x80000400, .big);
@@ -151,7 +151,7 @@ fn expectHeader(header: Header) !void {
     try std.testing.expectEqual(@as(u32, 0x80000400), header.entry);
     try std.testing.expectEqual(@as(u32, 0), header.sdk);
     try std.testing.expectEqual(@as(u64, 0), header.check);
-    try std.testing.expectEqualStrings("HOMEBREW" ++ (" " ** 12), &header.title);
+    try std.testing.expectEqualStrings("HOMEBREW" ++ "            ", &header.title);
     try std.testing.expectEqualStrings("NEDE", &header.code);
     try std.testing.expectEqual(@as(u8, 0), header.version);
 }
@@ -184,7 +184,7 @@ test "three layouts restore one header" {
             \\order: {s}
             \\bytes: 64
             \\
-        , .{ "HOMEBREW" ++ (" " ** 12), @tagName(order) });
+        , .{ "HOMEBREW" ++ "            ", @tagName(order) });
         try std.testing.expectEqualStrings(expected, report);
     }
 }
@@ -195,12 +195,12 @@ test "short, misaligned, and over-limit images have no header" {
     const short = big[0..63];
     try std.testing.expectError(error.TooShort, restore(allocator, short, default_limit));
 
-    var odd = [_]u8{0} ** 65;
+    var odd: [65]u8 = @splat(0);
     const pair = swapped(.pair, big);
     @memcpy(odd[0..64], &pair);
     try std.testing.expectError(error.Misaligned, restore(allocator, &odd, default_limit));
 
-    var unaligned = [_]u8{0} ** 66;
+    var unaligned: [66]u8 = @splat(0);
     const word = swapped(.word, big);
     @memcpy(unaligned[0..64], &word);
     try std.testing.expectError(error.Misaligned, restore(allocator, &unaligned, default_limit));
@@ -216,7 +216,7 @@ test "an unknown first word stays big-endian" {
     defer image.deinit(allocator);
     try std.testing.expectEqual(Order.big, image.order);
     try std.testing.expectEqual(@as(usize, 20), image.header.title.len);
-    try std.testing.expectEqualStrings("HOMEBREW" ++ (" " ** 12), &image.header.title);
+    try std.testing.expectEqualStrings("HOMEBREW" ++ "            ", &image.header.title);
     try std.testing.expectEqual(@as(u32, 0x81371240), image.header.bus);
 }
 

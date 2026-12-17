@@ -99,7 +99,7 @@ fn videoWord(video: Video) u32 {
 }
 
 fn homebrewImage() [0x1008]u8 {
-    var image = [_]u8{0} ** 0x1008;
+    var image: [0x1008]u8 = @splat(0);
     std.mem.writeInt(u32, image[0..4], 0x80371240, .big);
     std.mem.writeInt(u32, image[8..12], 0x80000400, .big);
     const game = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
@@ -134,7 +134,7 @@ test "homebrew boot copies the game and writes the boot registers" {
 }
 
 test "6103 subtracts 0x100000 and a bad identity writes nothing" {
-    var image = [_]u8{0} ** 0x1000;
+    var image: [0x1000]u8 = @splat(0);
     std.mem.writeInt(u32, image[8..12], 0x80125C00, .big);
     var m = try Machine.init(std.testing.allocator, &image, machine_mod.rdram_4mib);
     defer m.deinit();

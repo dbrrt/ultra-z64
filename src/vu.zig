@@ -1,19 +1,17 @@
 //! RSP vector file. Lane 0 is the first two bytes in data memory.
 
-const std = @import("std");
-
-pub const Vec = struct { lane: [8]u16 = .{0} ** 8 };
+pub const Vec = struct { lane: [8]u16 = @splat(0) };
 
 pub const Vu = struct {
-    v: [32]Vec = [_]Vec{.{}} ** 32,
-    hi: [8]u16 = .{0} ** 8,
-    md: [8]u16 = .{0} ** 8,
-    lo: [8]u16 = .{0} ** 8,
-    vcol: [8]u16 = .{0} ** 8,
-    vcoh: [8]u16 = .{0} ** 8,
-    vccl: [8]u16 = .{0} ** 8,
-    vcch: [8]u16 = .{0} ** 8,
-    vce: [8]u16 = .{0} ** 8,
+    v: [32]Vec = @splat(.{}),
+    hi: [8]u16 = @splat(0),
+    md: [8]u16 = @splat(0),
+    lo: [8]u16 = @splat(0),
+    vcol: [8]u16 = @splat(0),
+    vcoh: [8]u16 = @splat(0),
+    vccl: [8]u16 = @splat(0),
+    vcch: [8]u16 = @splat(0),
+    vce: [8]u16 = @splat(0),
     divin: u16 = 0,
     divout: u16 = 0,
     divdp: bool = false,
@@ -470,7 +468,7 @@ pub const Vu = struct {
             0x8 => self.hi,
             0x9 => self.md,
             0xA => self.lo,
-            else => .{0} ** 8,
+            else => @as([8]u16, @splat(0)),
         };
     }
 
@@ -488,21 +486,20 @@ pub const Vu = struct {
     }
 
     fn vrcp(self: *Vu, vd: usize, de: usize, vt: Vec, e: u32, low: bool) void {
-        const input = self.recipInput(vt, e, low);
-        const result = reciprocal(input, false);
-        self.divdp = false;
-        self.divout = @truncate(@as(u32, @bitCast(result)) >> 16);
-        self.lo = vt.lane;
-        self.v[vd].lane[de] = self.divout;
+        self.storeDiv(vd, de, vt, reciprocal(self.recipInput(vt, e, low), false));
     }
 
     fn vrsq(self: *Vu, vd: usize, de: usize, vt: Vec, e: u32, low: bool) void {
-        const input = self.recipInput(vt, e, low);
-        const result = reciprocal(input, true);
+        self.storeDiv(vd, de, vt, reciprocal(self.recipInput(vt, e, low), true));
+    }
+
+    /// The lane receives the low half of the 32-bit result. The divider output keeps the high half for the matching high instruction.
+    fn storeDiv(self: *Vu, vd: usize, de: usize, vt: Vec, result: i32) void {
+        const bits: u32 = @bitCast(result);
         self.divdp = false;
-        self.divout = @truncate(@as(u32, @bitCast(result)) >> 16);
+        self.divout = @truncate(bits >> 16);
         self.lo = vt.lane;
-        self.v[vd].lane[de] = self.divout;
+        self.v[vd].lane[de] = @truncate(bits);
     }
 
     fn vrcph(self: *Vu, vd: usize, de: usize, vt: Vec, e: u32) void {
@@ -791,7 +788,7 @@ pub const Vu = struct {
         const hi = switch (which) {
             0 => self.vcoh,
             1 => self.vcch,
-            else => .{0} ** 8,
+            else => @as([8]u16, @splat(0)),
         };
         const lo = switch (which) {
             0 => self.vcol,
@@ -852,7 +849,7 @@ fn broadcast(v: Vec, e: u32) Vec {
         7 => group(&out, 3),
         else => {
             const lane = v.lane[(e & 15) - 8];
-            out.lane = .{lane} ** 8;
+            out.lane = @splat(lane);
         },
     }
     return out;
@@ -972,15 +969,25 @@ fn reciprocal(input: i32, square: bool) i32 {
 }
 
 fn romRecip(index: u32) u16 {
-    const denom: u32 = (index + 512) << 1;
-    return @truncate((@as(u32, 1) << 22) / denom);
+    if (index == 0) return 0xFFFF;
+    const denom: u64 = index + 512;
+    return @truncate((((@as(u64, 1) << 34) / denom) + 1) >> 8);
 }
 
 fn romRoot(index: u32) u16 {
-    const odd = index & 1;
-    const base = (index & 0x1FE) + 512;
-    const denom: u32 = if (odd == 1) (base << 1) + 2 else base << 1;
-    const root = std.math.sqrt(@as(f64, @floatFromInt(denom)));
-    const scaled: u32 = @intFromFloat((@as(f64, 1 << 21)) / root);
-    return @truncate(scaled);
+    var denom: u64 = index + 512;
+    if (index & 1 == 1) denom >>= 1;
+    const limit = ((@as(u64, 1) << 44) - 1) / denom;
+    return @truncate(isqrt(limit) >> 1);
+}
+
+fn isqrt(n: u64) u64 {
+    if (n < 2) return n;
+    var x = n;
+    var y = (x + 1) / 2;
+    while (y < x) {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
 }

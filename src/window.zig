@@ -1,15 +1,208 @@
 //! Show a presented frame. The library does not import this module.
+//! The window is larger than the framebuffer. A saved frame blends each output pixel. The live window gives the framebuffer to the view, and the view scales it.
 
+const std = @import("std");
 const builtin = @import("builtin");
 
 pub const Pixel = struct { r: u8, g: u8, b: u8, a: u8 };
 
 pub const OpenError = error{ Unsupported, Empty, Failed };
 
+pub const unsupported_line = "cannot open a window";
+
+pub fn scaleOf(width: u32) u32 {
+    return @max(@as(u32, 1), 640 / @max(width, 1));
+}
+
+pub fn shownSize(width: u32, height: u32) struct { width: u32, height: u32 } {
+    const scale = scaleOf(width);
+    return .{ .width = width * scale, .height = height * scale };
+}
+
+pub fn shownPixel(pixels: []const Pixel, width: u32, x: u32, y: u32) Pixel {
+    const scale = scaleOf(width);
+    return pixels[(y / scale) * width + x / scale];
+}
+
+pub const Keys = struct {
+    a: bool = false,
+    b: bool = false,
+    z: bool = false,
+    start: bool = false,
+    up: bool = false,
+    down: bool = false,
+    left: bool = false,
+    right: bool = false,
+    l: bool = false,
+    r: bool = false,
+    stick_up: bool = false,
+    stick_down: bool = false,
+    stick_left: bool = false,
+    stick_right: bool = false,
+};
+
+pub const Pad = struct {
+    buttons: u16 = 0,
+    x: i8 = 0,
+    y: i8 = 0,
+};
+
+pub fn padFromKeys(keys: Keys) Pad {
+    var buttons: u16 = 0;
+    if (keys.a) buttons |= 0x8000;
+    if (keys.b) buttons |= 0x4000;
+    if (keys.z) buttons |= 0x2000;
+    if (keys.start) buttons |= 0x1000;
+    if (keys.up) buttons |= 0x0800;
+    if (keys.down) buttons |= 0x0400;
+    if (keys.left) buttons |= 0x0200;
+    if (keys.right) buttons |= 0x0100;
+    if (keys.l) buttons |= 0x0020;
+    if (keys.r) buttons |= 0x0010;
+    return .{
+        .buttons = buttons,
+        .x = axis(keys.stick_right, keys.stick_left),
+        .y = axis(keys.stick_up, keys.stick_down),
+    };
+}
+
+fn axis(positive: bool, negative: bool) i8 {
+    if (positive == negative) return 0;
+    return if (positive) 80 else -80;
+}
+
+/// Show one frame and pump the window. False means the window is gone or this system has none.
+pub fn showLive(pixels: []const Pixel, width: u32, height: u32) bool {
+    if (width == 0 or height == 0 or pixels.len < width * height) return true;
+    if (builtin.os.tag != .macos) return false;
+    const size = shownSize(width, height);
+    const mac = @import("window_mac.zig");
+    mac.paint(std.mem.sliceAsBytes(pixels), width, height, size.width, size.height) catch return false;
+    return mac.pump();
+}
+
+pub fn livePad() Pad {
+    if (builtin.os.tag != .macos) return .{};
+    const mac = @import("window_mac.zig");
+    return padFromKeys(.{
+        .a = mac.keyDown(7),
+        .b = mac.keyDown(8),
+        .z = mac.keyDown(6),
+        .start = mac.keyDown(36),
+        .left = mac.keyDown(123),
+        .right = mac.keyDown(124),
+        .down = mac.keyDown(125),
+        .up = mac.keyDown(126),
+        .l = mac.keyDown(12),
+        .r = mac.keyDown(14),
+        .stick_left = mac.keyDown(0),
+        .stick_down = mac.keyDown(1),
+        .stick_right = mac.keyDown(2),
+        .stick_up = mac.keyDown(13),
+    });
+}
+
 pub fn open(pixels: []const Pixel, width: u32, height: u32) OpenError!void {
     if (width == 0 or height == 0 or pixels.len < width * height) return error.Empty;
-    return switch (builtin.os.tag) {
-        .macos => @import("window_mac.zig").open(pixels, width, height),
-        else => error.Unsupported,
+    if (builtin.os.tag != .macos) return error.Unsupported;
+    const bmp = bitmap(pixels, width, height) orelse return error.Failed;
+    const size = shownSize(width, height);
+    return @import("window_mac.zig").show(bmp, size.width, size.height);
+}
+
+const Place = struct { i: u32, f: u32, j: u32 };
+
+/// Where an output pixel lands in the source. `f` is the mix toward the next source pixel, out of 256.
+fn place(p: u32, scale: u32, limit: u32) Place {
+    const numer = @as(i32, @intCast(p)) * 2 + 1 - @as(i32, @intCast(scale));
+    const denom: i32 = @intCast(scale * 2);
+    var pos = @divFloor(numer * 256, denom);
+    const max = @as(i32, @intCast(limit - 1)) * 256;
+    if (pos < 0) pos = 0;
+    if (pos > max) pos = max;
+    const i: u32 = @intCast(@divFloor(pos, 256));
+    const f: u32 = @intCast(pos - @as(i32, @intCast(i)) * 256);
+    return .{ .i = i, .f = f, .j = if (i + 1 < limit) i + 1 else i };
+}
+
+fn mix(a: u8, b: u8, t: u32) u8 {
+    return @intCast((@as(u32, a) * (256 - t) + @as(u32, b) * t) >> 8);
+}
+
+fn mixPixel(a: Pixel, b: Pixel, t: u32) Pixel {
+    return .{
+        .r = mix(a.r, b.r, t),
+        .g = mix(a.g, b.g, t),
+        .b = mix(a.b, b.b, t),
+        .a = mix(a.a, b.a, t),
     };
+}
+
+fn sample(pixels: []const Pixel, width: u32, height: u32, x: u32, y: u32, scale: u32) Pixel {
+    const px = place(x, scale, width);
+    const py = place(y, scale, height);
+    const row0 = py.i * width;
+    const row1 = py.j * width;
+    const top = mixPixel(pixels[row0 + px.i], pixels[row0 + px.j], px.f);
+    const bot = mixPixel(pixels[row1 + px.i], pixels[row1 + px.j], px.f);
+    return mixPixel(top, bot, py.f);
+}
+
+fn bitmap(pixels: []const Pixel, width: u32, height: u32) ?[]u8 {
+    const scale = scaleOf(width);
+    const out_w = width * scale;
+    const out_h = height * scale;
+    const row: u32 = out_w * 3;
+    const file_size: usize = 54 + @as(usize, row) * out_h;
+    const buf = std.heap.page_allocator.alloc(u8, file_size) catch return null;
+    @memset(buf, 0);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    std.mem.writeInt(u32, buf[2..6], @intCast(file_size), .little);
+    std.mem.writeInt(u32, buf[10..14], 54, .little);
+    std.mem.writeInt(u32, buf[14..18], 40, .little);
+    std.mem.writeInt(i32, buf[18..22], @intCast(out_w), .little);
+    std.mem.writeInt(i32, buf[22..26], @intCast(out_h), .little);
+    std.mem.writeInt(u16, buf[26..28], 1, .little);
+    std.mem.writeInt(u16, buf[28..30], 24, .little);
+    var y: u32 = 0;
+    while (y < out_h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < out_w) : (x += 1) {
+            const pixel = sample(pixels, width, height, x, y, scale);
+            const dst_y = out_h - 1 - y;
+            const at: usize = 54 + @as(usize, dst_y) * row + x * 3;
+            buf[at] = pixel.b;
+            buf[at + 1] = pixel.g;
+            buf[at + 2] = pixel.r;
+        }
+    }
+    return buf;
+}
+
+test "a doubled frame blends the rows instead of copying them" {
+    const pixels = [_]Pixel{
+        .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+        .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+        .{ .r = 200, .g = 100, .b = 50, .a = 255 },
+        .{ .r = 200, .g = 100, .b = 50, .a = 255 },
+    };
+    // width 2, scale is 320. The output row on the boundary is neither source row.
+    const scale = scaleOf(2);
+    const boundary = sample(&pixels, 2, 2, 0, scale, scale);
+    try std.testing.expect(boundary.r > 0 and boundary.r < 200);
+}
+
+test "held keys are the controller" {
+    const pad = padFromKeys(.{
+        .a = true,
+        .up = true,
+        .stick_up = true,
+        .stick_left = true,
+    });
+    try std.testing.expectEqual(@as(u16, 0x8800), pad.buttons);
+    try std.testing.expectEqual(@as(i8, 80), pad.y);
+    try std.testing.expectEqual(@as(i8, -80), pad.x);
+    const still = padFromKeys(.{ .stick_up = true, .stick_down = true });
+    try std.testing.expectEqual(@as(i8, 0), still.y);
 }

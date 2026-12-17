@@ -1,4 +1,5 @@
 //! Video interface. Identity scale only. 16-bit and 32-bit frames.
+//! A matching line latches the video interrupt until the line register is written.
 
 const mi_mod = @import("mi.zig");
 const cop0_mod = @import("cop0.zig");
@@ -50,11 +51,15 @@ pub const Vi = struct {
             0x08 => self.width = value,
             0x0C => self.interrupt = value,
             0x10 => {
-                self.line = value;
-                self.publish(mi, cop0);
+                mi.pending &= ~mi_mod.Mi.vi_bit;
+                mi.sync(cop0);
             },
             0x14 => self.burst = value,
-            0x18 => self.vsync = value,
+            0x18 => {
+                // The beam is already moving when the game programs a full field. Starting at the top would raise the line-2 interrupt a few thousand instructions later, before the event queue exists.
+                if (self.vsync == 0 and value >= 525) self.line = value / 2;
+                self.vsync = value;
+            },
             0x1C => self.hsync = value,
             0x20 => self.leap = value,
             0x24 => self.hrange = value,
@@ -67,8 +72,14 @@ pub const Vi = struct {
         return true;
     }
 
+    /// Retired instructions per scanline. A full NTSC or PAL blank keeps Count near the hardware blank. A short fixture vsync stays at 32 so earlier instruction counts still match.
+    pub fn lineInstructions(vsync: u32) u32 {
+        if (vsync >= 525) return 1488;
+        return 32;
+    }
+
     pub fn publish(self: *const Vi, mi: *mi_mod.Mi, cop0: *cop0_mod.Cop0) void {
-        if (self.line == self.interrupt) mi.pending |= mi_mod.Mi.vi_bit else mi.pending &= ~mi_mod.Mi.vi_bit;
+        if (self.line == self.interrupt) mi.pending |= mi_mod.Mi.vi_bit;
         mi.sync(cop0);
     }
 
@@ -120,6 +131,28 @@ fn expand5(value: u5) u8 {
 
 fn stdRead16(bytes: *const [2]u8) u16 {
     return @import("std").mem.readInt(u16, bytes, .big);
+}
+
+test "a full field starts halfway down and a short field stays at the top" {
+    const testing = @import("std").testing;
+    var vi = Vi{};
+    var mi = mi_mod.Mi{};
+    var cop0 = cop0_mod.Cop0{};
+    try testing.expect(vi.write(&mi, &cop0, 0x18, 525));
+    try testing.expectEqual(@as(u32, 262), vi.line);
+    try testing.expect(vi.write(&mi, &cop0, 0x18, 525));
+    try testing.expectEqual(@as(u32, 262), vi.line);
+    var short = Vi{};
+    try testing.expect(short.write(&mi, &cop0, 0x18, 32));
+    try testing.expectEqual(@as(u32, 0), short.line);
+}
+
+test "a full blank uses the longer scanline and a short one stays at 32" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u32, 1488), Vi.lineInstructions(525));
+    try testing.expectEqual(@as(u32, 1488), Vi.lineInstructions(625));
+    try testing.expectEqual(@as(u32, 32), Vi.lineInstructions(32));
+    try testing.expectEqual(@as(u32, 32), Vi.lineInstructions(0));
 }
 
 test "a red 16-bit pixel expands by repeating its top bits" {

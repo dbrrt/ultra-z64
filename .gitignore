@@ -3,3 +3,8 @@ zig-out/
 .DS_Store
 roms/*
 !roms/.gitkeep
+node_modules/
+web/node_modules/
+web/dist/
+web/.astro/
+web/public/*.wasm

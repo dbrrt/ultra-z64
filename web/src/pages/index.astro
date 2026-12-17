@@ -1,0 +1,155 @@
+---
+---
+
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ultra64</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #16130f;
+        --ink: #f4efe6;
+        --muted: #b7ad9f;
+        --line: #3c342b;
+        --fill: #221c17;
+        --accent: #e23d2b;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--ink);
+        font: 17px/1.45 "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+      }
+      main {
+        width: min(880px, calc(100% - 32px));
+        margin: 0 auto;
+        padding: 36px 0 72px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 2rem;
+        font-weight: 600;
+        letter-spacing: -0.03em;
+      }
+      p { margin: 8px 0 0; color: var(--muted); max-width: 62ch; }
+      .stage {
+        margin-top: 28px;
+        padding: 16px;
+        background: #000;
+        border: 1px solid var(--line);
+      }
+      canvas {
+        display: block;
+        width: min(100%, 640px);
+        height: auto;
+        margin: 0 auto;
+        background: #000;
+        image-rendering: pixelated;
+      }
+      form {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px 14px;
+        align-items: end;
+        margin-top: 18px;
+      }
+      label { display: grid; gap: 4px; color: var(--muted); font-size: 0.85rem; }
+      button, select, input[type="file"] { font: inherit; color: var(--ink); }
+      button, select {
+        background: var(--fill);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 8px 12px;
+      }
+      button { background: var(--accent); border-color: var(--accent); color: #1a0b08; font-weight: 600; }
+      button:disabled, input:disabled { opacity: 0.45; }
+      #status { min-height: 1.4em; margin-top: 14px; }
+      kbd {
+        font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+        font-size: 0.85em;
+        border: 1px solid var(--line);
+        padding: 0 0.35em;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>ultra64</h1>
+      <p>
+        A Nintendo 64 player in the browser. The demo needs no cartridge.
+        A file you choose stays on this machine.
+      </p>
+      <div class="stage">
+        <canvas id="screen" width="640" height="480"></canvas>
+      </div>
+      <form>
+        <button id="demo" type="button" disabled>Demo</button>
+        <label>
+          Cartridge
+          <input id="rom" type="file" accept=".z64,.n64,.v64,.rom" disabled />
+        </label>
+        <label>
+          Memory
+          <select id="memory">
+            <option value="4" selected>4 MiB</option>
+            <option value="8">8 MiB</option>
+          </select>
+        </label>
+        <label>
+          Video
+          <select id="video">
+            <option value="0" selected>NTSC</option>
+            <option value="1">PAL</option>
+            <option value="2">MPAL</option>
+          </select>
+        </label>
+        <label>
+          CIC
+          <select id="cic">
+            <option value="0" selected>homebrew</option>
+            <option value="6101">6101</option>
+            <option value="6102">6102</option>
+            <option value="6103">6103</option>
+            <option value="6105">6105</option>
+            <option value="6106">6106</option>
+            <option value="7102">7102</option>
+          </select>
+        </label>
+        <label>
+          Save
+          <select id="save-kind">
+            <option value="255" selected>none</option>
+            <option value="0">header</option>
+            <option value="1">EEPROM</option>
+            <option value="2">SRAM</option>
+            <option value="3">Flash</option>
+          </select>
+        </label>
+        <label>
+          Save file
+          <input id="save-file" type="file" />
+        </label>
+        <button id="save-down" type="button" disabled>Download save</button>
+      </form>
+      <p id="status">Loading the player…</p>
+      <p>
+        <kbd>Arrows</kbd> pad,
+        <kbd>X</kbd> A,
+        <kbd>C</kbd> B,
+        <kbd>Z</kbd> Z,
+        <kbd>Enter</kbd> Start,
+        <kbd>Q</kbd> L,
+        <kbd>E</kbd> R,
+        <kbd>WASD</kbd> stick.
+      </p>
+    </main>
+    <script>
+      import { start } from "../scripts/play.ts";
+      start();
+    </script>
+  </body>
+</html>

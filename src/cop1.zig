@@ -3,7 +3,7 @@
 const std = @import("std");
 
 pub const Cop1 = struct {
-    f: [32]u64 = [_]u64{0} ** 32,
+    f: [32]u64 = @splat(0),
     fcsr: u32 = 0,
 
     pub const fir: u32 = 0x00000B00;

@@ -4,6 +4,8 @@ fn linkWindow(mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (target.result.os.tag != .macos) return;
     mod.link_libc = true;
     mod.linkFramework("AppKit", .{});
+    mod.linkFramework("CoreFoundation", .{});
+    mod.linkFramework("CoreGraphics", .{});
 }
 
 pub fn build(b: *std.Build) void {
@@ -27,7 +29,12 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
-    if (b.args) |args| run_cmd.addArgs(args);
+    // Zig 0.17 forwards `zig build run -- …` with addPassthruArgs. 0.16 still exposes b.args.
+    if (comptime @hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run_cmd.addPassthruArgs();
+    } else if (b.args) |args| {
+        run_cmd.addArgs(args);
+    }
     const run_step = b.step("run", "Run ultra64");
     run_step.dependOn(&run_cmd.step);
 
@@ -49,7 +56,36 @@ pub fn build(b: *std.Build) void {
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
     const run_cli_tests = b.addRunArtifact(cli_tests);
 
+    const player_mod = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const player_tests = b.addTest(.{ .root_module = player_mod });
+    const run_player_tests = b.addRunArtifact(player_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_player_tests.step);
+
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_mod = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = wasm_target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    const wasm = b.addExecutable(.{
+        .name = "ultra64",
+        .root_module = wasm_mod,
+    });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    const install_wasm = b.addInstallArtifact(wasm, .{});
+    const wasm_step = b.step("wasm", "Build the browser player");
+    wasm_step.dependOn(&install_wasm.step);
 }

@@ -46,7 +46,7 @@ const ShiftKind = enum { sll, srl, sra };
 const Extend = enum { s8, u8, s16, u16, s32, u32, u64 };
 
 pub const Cpu = struct {
-    r: [32]u64 = [_]u64{0} ** 32,
+    r: [32]u64 = @splat(0),
     hi: u64 = 0,
     lo: u64 = 0,
     pc: u64 = 0,
@@ -66,6 +66,7 @@ pub const Cpu = struct {
             switch (self.step(m)) {
                 .retired => {
                     self.cop0.retire();
+                    m.retirePi();
                     self.count -= 1;
                     if (!m.rsp.halted and !self.stopped) {
                         switch (m.rsp.step(m.rdram, &m.mi)) {
@@ -1779,7 +1780,7 @@ fn installTimerHandler(m: *Machine) void {
 }
 
 test "the timer interrupts once when count reaches compare" {
-    const nops = [_]u32{0} ** 8;
+    const nops: [8]u32 = @splat(0);
     {
         var m = try fresh();
         defer m.deinit();
@@ -1810,6 +1811,51 @@ test "the timer interrupts once when count reaches compare" {
         try std.testing.expectEqual(@as(u64, 0x80001020), m.cpu.pc);
         try std.testing.expectEqual(@as(u64, 8), m.cpu.cop0.count);
     }
+}
+
+test "the handler reads Cause with the RCP bit set and exception code 0" {
+    var m = try fresh();
+    defer m.deinit();
+    std.mem.writeInt(u32, m.rdram[0x180..][0..4], encCop(0, 2, 13), .big);
+    try std.testing.expect(m.write(.physical, 0x0430000C, .word, 1 << 7) == null);
+    try std.testing.expect(m.write(.physical, 0x0440000C, .word, 2) == null);
+    m.vi.line = 2;
+    m.vi.publish(&m.mi, &m.cpu.cop0);
+    m.cpu.cop0.status = 1 | (1 << 10);
+    m.cpu.pc = 0x80001000;
+    m.cpu.run(&m, 2);
+    try std.testing.expect(!m.cpu.stopped);
+    try std.testing.expect(m.cpu.r[2] & (1 << 10) != 0);
+    try std.testing.expectEqual(@as(u64, 0), (m.cpu.r[2] >> 2) & 31);
+    try std.testing.expectEqual(@as(u5, 0), m.cpu.cop0.excCode());
+    try std.testing.expect(m.write(.physical, 0x04400010, .word, 9) == null);
+    try std.testing.expect(m.cpu.cop0.cause & (1 << 10) == 0);
+    try std.testing.expectEqual(@as(u32, 2), m.vi.line);
+}
+
+test "an interrupt between a link load and its store fails the store" {
+    var m = try fresh();
+    defer m.deinit();
+    installTimerHandler(&m);
+    m.cpu.r[8] = 0x80002000;
+    m.cpu.r[4] = 0x11;
+    m.cpu.cop0.compare = 1;
+    m.cpu.cop0.status = 1 | (1 << 15);
+    std.mem.writeInt(u32, m.rdram[0x2000..][0..4], 7, .big);
+    runProgram(&m, &.{
+        encI(0x30, 8, 3, 0), // ll r3, 0(r8)
+        encI(0x38, 8, 4, 0), // sc r4, 0(r8)
+        encI(0x0D, 0, 4, 0x11), // ori r4, r0, 0x11
+        encI(0x30, 8, 3, 0), // ll r3, 0(r8)
+        encI(0x38, 8, 4, 0), // sc r4, 0(r8)
+    }, 6);
+    try std.testing.expect(!m.cpu.stopped);
+    try expectReg(&m, 4, 0);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, m.rdram[0x2000..][0..4], .big));
+    m.cpu.run(&m, 3);
+    try std.testing.expect(!m.cpu.stopped);
+    try expectReg(&m, 4, 1);
+    try std.testing.expectEqual(@as(u32, 0x11), std.mem.readInt(u32, m.rdram[0x2000..][0..4], .big));
 }
 
 test "a link store succeeds only while the record is intact" {
@@ -1918,7 +1964,7 @@ test "exit fixture pins registers, hi, lo, and the word at physical 0x1000" {
     try std.testing.expectEqual(@as(u32, 0), m.cpu.count);
     try std.testing.expectEqual(@as(u64, 0x80001000) + program.len * 4, m.cpu.pc);
 
-    var expected = [_]u64{0} ** 32;
+    var expected: [32]u64 = @splat(0);
     expected[2] = 5;
     expected[3] = 7;
     expected[4] = 1;
@@ -2226,6 +2272,55 @@ test "a sign-extended kernel address reaches the same physical byte" {
     runProgram(&m, &.{encI(0x2B, 1, 2, 0)}, 1);
     try std.testing.expect(!m.cpu.stopped);
     try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB, 0xCC, 0xDD }, m.rdram[0x1000..0x1004]);
+}
+
+fn runScalarTask() !u32 {
+    var m = try fresh();
+    defer m.deinit();
+    // Data words 2 and 3, then the five scalar words, then status 0x101, then a poll for break.
+    const program = [_]u32{
+        encI(0x0F, 0, 1, 0xA400),
+        encI(9, 0, 2, 2),
+        encI(0x2B, 1, 2, 0),
+        encI(9, 0, 2, 3),
+        encI(0x2B, 1, 2, 4),
+        encI(9, 1, 6, 0x1000),
+        encI(0x0F, 0, 2, 0x8C01),
+        encI(0x0D, 2, 2, 0),
+        encI(0x2B, 6, 2, 0),
+        encI(0x0F, 0, 2, 0x8C02),
+        encI(0x0D, 2, 2, 4),
+        encI(0x2B, 6, 2, 4),
+        encI(0x0F, 0, 2, 0x0022),
+        encI(0x0D, 2, 2, 0x1821),
+        encI(0x2B, 6, 2, 8),
+        encI(0x0F, 0, 2, 0xAC03),
+        encI(0x0D, 2, 2, 8),
+        encI(0x2B, 6, 2, 12),
+        encI(9, 0, 2, 0xD),
+        encI(0x2B, 6, 2, 16),
+        encI(0x0F, 0, 3, 0xA404),
+        encI(0x0D, 3, 3, 0x10),
+        encI(9, 0, 2, 0x101),
+        encI(0x2B, 3, 2, 0),
+        encI(0x23, 3, 4, 0),
+        encI(0x0C, 4, 4, 2),
+        encI(4, 4, 0, 0xFFFD),
+        0,
+        encI(0x23, 1, 5, 8),
+    };
+    runProgram(&m, &program, 64);
+    try std.testing.expect(!m.cpu.stopped);
+    try std.testing.expect(m.rsp.halted and m.rsp.broke);
+    try std.testing.expect(m.mi.pending & @import("mi.zig").Mi.sp_bit != 0);
+    try std.testing.expectEqual(@as(usize, 0), m.rdp.commands.items.len);
+    try std.testing.expectEqual(@as(u64, 5), m.cpu.r[5]);
+    return std.mem.readInt(u32, m.rsp.dmem[8..12], .big);
+}
+
+test "the main processor starts the scalar task and sees the break" {
+    try std.testing.expectEqual(@as(u32, 5), try runScalarTask());
+    try std.testing.expectEqual(@as(u32, 5), try runScalarTask());
 }
 
 test "schoolbook multiply returns the high half" {

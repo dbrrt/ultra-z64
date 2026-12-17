@@ -8,7 +8,7 @@
 | `0x04` | Origin, physical, bits 23:0. |
 | `0x08` | Width in pixels. |
 | `0x0C` | Interrupt line. |
-| `0x10` | Current line. A write clears the video interrupt bit. |
+| `0x10` | Current line. A write clears the video interrupt bit and leaves the line unchanged. |
 | `0x18` | Vertical sync. Stored. Wave 010 wraps the line here. |
 | `0x24` | Horizontal range. Stored. |
 | `0x28` | Vertical range. Start bits 25:16, end bits 9:0. |
@@ -45,9 +45,10 @@ bit positions as the pending register.
 ## Interrupt
 
 When the current line equals the interrupt line, pending bit 3 sets.
-If mask bit 3 is set, Cause bit 10 sets. The CPU takes ExcCode 0 when
-Status bit 10, Status bit 0, and both exception levels allow it, at the
-next instruction boundary.
+The bit stays set when the line moves on. A write to the current-line
+register clears it. If mask bit 3 is set, Cause bit 10 sets. The CPU
+takes ExcCode 0 when Status bit 10, Status bit 0, and both exception
+levels allow it, at the next instruction boundary.
 
 PI finish from wave 008 sets pending bit 4 by the same rule. SI finish
 sets pending bit 1. SP, AI, and DP stay clear until their waves.
