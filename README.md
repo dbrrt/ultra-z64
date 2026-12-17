@@ -6,11 +6,12 @@
 </h1>
 
 <p align="center">
-<b>A Nintendo 64 player in Zig.</b>
+<b>A Nintendo 64 emulator in pure Zig.</b>
 </p>
 
 <p align="center">
   <a href="https://ziglang.org/download/"><img alt="Zig 0.16.0" src="https://img.shields.io/badge/zig-0.16.0-f7a41d.svg" /></a>
+  <a href="https://github.com/dbrrt/ultra-z64/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/dbrrt/ultra-z64/ci.yml?branch=main&label=tests" /></a>
 </p>
 
 <p align="center">

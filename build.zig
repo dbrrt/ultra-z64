@@ -18,6 +18,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const logos = b.createModule(.{
+        .root_source_file = b.path("assets/logos.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/cli.zig"),
@@ -26,6 +31,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("ultra64", mod);
     linkWindow(exe_mod, target);
+    exe_mod.addImport("logos", logos);
     const exe = b.addExecutable(.{ .name = "ultra64", .root_module = exe_mod });
     b.installArtifact(exe);
 
@@ -54,6 +60,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     linkWindow(cli_mod, target);
+    cli_mod.addImport("logos", logos);
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
     const run_cli_tests = b.addRunArtifact(cli_tests);
 

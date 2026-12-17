@@ -13,6 +13,7 @@ extern "c" fn objc_registerClassPair(class: Id) void;
 extern "c" fn class_addMethod(class: Id, name: Sel, imp: *const anyopaque, types: [*:0]const u8) bool;
 
 const NSRect = extern struct { x: f64, y: f64, width: f64, height: f64 };
+const NSSize = extern struct { width: f64, height: f64 };
 
 extern "c" fn CGEventSourceKeyState(state: i32, key: u16) bool;
 extern "c" fn CGEventSourceButtonState(state: i32, button: u32) bool;
@@ -329,17 +330,88 @@ fn onController(_: Id, _: Sel, _: Id) callconv(.c) void {
     inform("Controller", "Arrows are the pad. WASD is the stick. X is A, C is B, Z is Z, Return is Start, Q is L, and E is R. Escape shows the menu.");
 }
 
+const logos = @import("logos");
+const about_logo_light = logos.light;
+const about_logo_dark = logos.dark;
+const about_logo_w: f64 = 951;
+const about_logo_h: f64 = 964;
+
 fn onAbout(_: Id, _: Sel, _: Id) callconv(.c) void {
     const held = autorelease();
     defer drain(held);
     const alert = msg0(msg0(class("NSAlert"), "alloc"), "init") orelse return;
     const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra64") orelse return;
-    const body = msgStr(class("NSString"), "stringWithUTF8String:", "A Nintendo 64 player in Zig.") orelse return;
+    const body = msgStr(class("NSString"), "stringWithUTF8String:", "A Nintendo 64 emulator in pure Zig.") orelse return;
     const ok = msgStr(class("NSString"), "stringWithUTF8String:", "OK") orelse return;
     _ = msg1(alert, "setMessageText:", title);
     _ = msg1(alert, "setInformativeText:", body);
+    _ = msg1u64(alert, "setAlertStyle:", 1);
+    if (aboutImage(64)) |icon| {
+        _ = msg1(alert, "setIcon:", icon);
+        _ = msg0(icon, "release");
+    }
+    if (aboutLogo()) |host| {
+        _ = msg1(alert, "setAccessoryView:", host);
+        _ = msg0(host, "release");
+    }
     _ = msg1(alert, "addButtonWithTitle:", ok);
     _ = msgI64(alert, "runModal");
+}
+
+fn aboutImage(side: f64) ?Id {
+    const bytes = if (darkAqua()) about_logo_dark else about_logo_light;
+    const data = msgBytes(class("NSData"), "dataWithBytes:length:", bytes.ptr, bytes.len) orelse return null;
+    const image = msg1(msg0(class("NSImage"), "alloc"), "initWithData:", data) orelse return null;
+    setImageSize(image, side, side * about_logo_h / about_logo_w);
+    return image;
+}
+
+/// The lockup sits under the title. The icon well is too small for the wordmark.
+fn aboutLogo() ?Id {
+    const side: f64 = 200;
+    const height = side * about_logo_h / about_logo_w;
+    const width: f64 = 280;
+    const image = aboutImage(side) orelse return null;
+    const host = msgRect(msg0(class("NSView"), "alloc"), "initWithFrame:", .{ .x = 0, .y = 0, .width = width, .height = height }) orelse {
+        _ = msg0(image, "release");
+        return null;
+    };
+    const frame = NSRect{ .x = (width - side) / 2, .y = 0, .width = side, .height = height };
+    const view = msgRect(msg0(class("NSImageView"), "alloc"), "initWithFrame:", frame) orelse {
+        _ = msg0(image, "release");
+        _ = msg0(host, "release");
+        return null;
+    };
+    _ = msg1u64(view, "setImageScaling:", 3);
+    _ = msg1(view, "setImage:", image);
+    _ = msg0(image, "release");
+    _ = msg1(host, "addSubview:", view);
+    _ = msg0(view, "release");
+    return host;
+}
+
+fn darkAqua() bool {
+    const app = msg0(class("NSApplication"), "sharedApplication") orelse return false;
+    const appearance = msg0(app, "effectiveAppearance") orelse return false;
+    const aqua = msgStr(class("NSString"), "stringWithUTF8String:", "NSAppearanceNameAqua") orelse return false;
+    const dark = msgStr(class("NSString"), "stringWithUTF8String:", "NSAppearanceNameDarkAqua") orelse return false;
+    const names = msg0(class("NSMutableArray"), "array") orelse return false;
+    _ = msg1(names, "addObject:", aqua);
+    _ = msg1(names, "addObject:", dark);
+    const match = msg1(appearance, "bestMatchFromAppearancesWithNames:", names) orelse return false;
+    return msgBool1(match, "isEqualToString:", dark) != 0;
+}
+
+fn setImageSize(image: Id, width: f64, height: f64) void {
+    const F = *const fn (Id, Sel, NSSize) callconv(.c) void;
+    const f: F = @ptrCast(&objc_msgSend);
+    f(image, selector("setSize:"), .{ .width = width, .height = height });
+}
+
+fn msgBool1(recv: Id, name: [*:0]const u8, arg: Id) u8 {
+    const F = *const fn (Id, Sel, Id) callconv(.c) u8;
+    const f: F = @ptrCast(&objc_msgSend);
+    return f(recv, selector(name), arg);
 }
 
 fn fileTypes() ?Id {
