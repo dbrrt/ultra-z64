@@ -42,7 +42,7 @@ const Tile = struct {
     th: u12 = 0,
     /// Set when Load Block placed this tile. The bytes stay in the order they were loaded.
     block: bool = false,
-    /// The row stride matches 16-bit pixels even though the tile says 32-bit.
+    /// 32-bit texels: red and green on the line, blue and alpha in the other half of texture memory.
     packed16: bool = false,
 };
 
@@ -461,7 +461,7 @@ fn storeTile(self: *Rdp, word: u64) void {
         .mirror_s = ((word >> 8) & 1) == 1,
         .mask_s = @truncate(word >> 4),
         .shift_s = @truncate(word),
-        // A 32-bit row of this width would be twice the programmed line. The line matches 16-bit pixels.
+        // A 32-bit row keeps red and green on this line and blue and alpha in the other half of texture memory. The line is the 16-bit stride.
         .packed16 = siz == 3 and self.tex_width != 0 and @as(u32, line) * 4 == self.tex_width,
     };
 }
@@ -1584,12 +1584,12 @@ fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
     if (tile.format == 1) return null;
     if (tile.format == 0 and tile.size == 3) {
         if (tile.packed16) {
-            const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
+            const halves = split32(tile, ss, tt) orelse return null;
             return .{
-                .r = expand5(@truncate(pix >> 11)),
-                .g = expand5(@truncate(pix >> 6)),
-                .b = expand5(@truncate(pix >> 1)),
-                .a = if (pix & 1 == 0) 0 else 255,
+                .r = self.tmem[halves.rg],
+                .g = self.tmem[halves.rg + 1],
+                .b = self.tmem[halves.ba],
+                .a = self.tmem[halves.ba + 1],
             };
         }
         if (ss < 0 or tt < 0) return null;
@@ -1792,6 +1792,7 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const row_texels: u32 = @intCast(sh - sl + 1);
     const rows: u32 = @intCast(th - tl + 1);
     if (rows > 2048 or row_texels > 2048) return error.Refused;
+    if (tile.packed16 and bpp == 4) return loadSplit(self, tile, sl, tl, sh, th, rdram);
     if (rows > 1 and (tile.line == 0 or @as(u32, tile.line) * 8 < row_texels * bpp)) return error.Refused;
     var t = tl;
     while (t <= th) : (t += 1) {
@@ -1813,6 +1814,32 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     }
 }
 
+fn loadSplit(self: *Rdp, tile: Tile, sl: i32, tl: i32, sh: i32, th: i32, rdram: []const u8) Error!void {
+    const row_texels: u32 = @intCast(sh - sl + 1);
+    const rows: u32 = @intCast(th - tl + 1);
+    if (rows > 1 and (tile.line == 0 or @as(u32, tile.line) * 8 < row_texels * 2)) return error.Refused;
+    var t = tl;
+    while (t <= th) : (t += 1) {
+        var s = sl;
+        while (s <= sh) : (s += 1) {
+            const src = imageBytes(self.tex_addr, self.tex_width, s, t, 4);
+            if (split32(tile, s - sl, t - tl) == null or src + 4 > rdram.len) return error.Refused;
+        }
+    }
+    t = tl;
+    while (t <= th) : (t += 1) {
+        var s = sl;
+        while (s <= sh) : (s += 1) {
+            const src: usize = @intCast(imageBytes(self.tex_addr, self.tex_width, s, t, 4));
+            const halves = split32(tile, s - sl, t - tl).?;
+            self.tmem[halves.rg] = rdram[src];
+            self.tmem[halves.rg + 1] = rdram[src + 1];
+            self.tmem[halves.ba] = rdram[src + 2];
+            self.tmem[halves.ba + 1] = rdram[src + 3];
+        }
+    }
+}
+
 fn imageAt(addr: u32, width: u32, s: i32, t: i32) u64 {
     return imageBytes(addr, width, s, t, 2);
 }
@@ -1827,6 +1854,16 @@ fn tileBytes(tile: Tile, s: i32, t: i32, bpp: u32) u64 {
 
 fn tileAt(tile: Tile, s: i32, t: i32) u64 {
     return @as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s)) * 2;
+}
+
+/// Red and green sit on the tile line. Blue and alpha sit in the other half of texture memory, 2048 bytes away.
+fn split32(tile: Tile, s: i32, t: i32) ?struct { rg: usize, ba: usize } {
+    if (s < 0 or t < 0) return null;
+    if (t > 0 and tile.line == 0) return null;
+    const rg = tileAt(tile, s, t);
+    const ba = rg ^ 0x800;
+    if (rg + 2 > 4096 or ba + 2 > 4096) return null;
+    return .{ .rg = @intCast(rg), .ba = @intCast(ba) };
 }
 
 fn plain(tile: Tile) bool {
