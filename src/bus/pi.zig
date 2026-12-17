@@ -1,7 +1,7 @@
 //! PI DMA. Length registers hold the count minus one. The copy finishes before the write returns.
 //! Domain timing words store. SRAM and Flash move through the caller's save. ROM stays read-only.
 
-const save_mod = @import("save.zig");
+const save_mod = @import("../cart/save.zig");
 
 const cart_base: u32 = 0x10000000;
 

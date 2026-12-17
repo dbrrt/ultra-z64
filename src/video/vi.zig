@@ -1,8 +1,8 @@
 //! Video interface. Identity scale only. 16-bit and 32-bit frames.
 //! A matching line latches the video interrupt until the line register is written.
 
-const mi_mod = @import("mi.zig");
-const cop0_mod = @import("cop0.zig");
+const mi_mod = @import("../bus/mi.zig");
+const cop0_mod = @import("../cpu/cop0.zig");
 
 pub const Rgba = struct { r: u8, g: u8, b: u8, a: u8 };
 

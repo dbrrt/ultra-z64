@@ -282,7 +282,7 @@ fn onPickAudio(_: Id, _: Sel, sender: Id) callconv(.c) void {
 }
 
 fn onAudio(_: Id, _: Sel, _: Id) callconv(.c) void {
-    const speaker = @import("speaker.zig");
+    const speaker = @import("../audio/speaker.zig");
     const current = speaker.mode();
     const held = autorelease();
     defer drain(held);
@@ -299,7 +299,7 @@ fn onAudio(_: Id, _: Sel, _: Id) callconv(.c) void {
     const height = row * @as(f64, @floatFromInt(labels.len));
     const host = msgRect(msg0(class("NSView"), "alloc"), "initWithFrame:", .{ .x = 0, .y = 0, .width = width, .height = height }) orelse return;
     const target = menuTarget() orelse return;
-    var buttons: [labels.len]Id = .{null} ** labels.len;
+    var buttons: [labels.len]Id = @splat(null);
     for (labels, 0..) |label, index| {
         const y = height - row * @as(f64, @floatFromInt(index + 1));
         const button = msgRect(msg0(class("NSButton"), "alloc"), "initWithFrame:", .{ .x = 0, .y = y, .width = width, .height = row - 2 }) orelse continue;

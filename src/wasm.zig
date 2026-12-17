@@ -2,12 +2,12 @@
 //! This file is not part of the library.
 
 const std = @import("std");
-const boot_mod = @import("boot.zig");
-const cart_mod = @import("cart.zig");
-const machine_mod = @import("machine.zig");
-const run_mod = @import("run.zig");
-const save_mod = @import("save.zig");
-const vi_mod = @import("vi.zig");
+const boot_mod = @import("cart/boot.zig");
+const cart_mod = @import("cart/cart.zig");
+const machine_mod = @import("machine/machine.zig");
+const run_mod = @import("machine/run.zig");
+const save_mod = @import("cart/save.zig");
+const vi_mod = @import("video/vi.zig");
 
 const allocator = std.heap.page_allocator;
 const max_cart = cart_mod.default_limit;

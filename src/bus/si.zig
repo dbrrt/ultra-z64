@@ -1,6 +1,6 @@
 //! SI DMA and the four controller ports. PIF ROM reads are zero.
 
-const save_mod = @import("save.zig");
+const save_mod = @import("../cart/save.zig");
 
 pub const Port = struct {
     present: bool = false,

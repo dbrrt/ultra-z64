@@ -1,9 +1,9 @@
 const std = @import("std");
-const bus = @import("bus.zig");
+const bus = @import("../bus/bus.zig");
 const cop0_mod = @import("cop0.zig");
 const cop1_mod = @import("cop1.zig");
 const tlb_mod = @import("tlb.zig");
-const machine_mod = @import("machine.zig");
+const machine_mod = @import("../machine/machine.zig");
 const Machine = machine_mod.Machine;
 
 pub const Delay = struct {
@@ -2312,7 +2312,7 @@ fn runScalarTask() !u32 {
     runProgram(&m, &program, 64);
     try std.testing.expect(!m.cpu.stopped);
     try std.testing.expect(m.rsp.halted and m.rsp.broke);
-    try std.testing.expect(m.mi.pending & @import("mi.zig").Mi.sp_bit != 0);
+    try std.testing.expect(m.mi.pending & @import("../bus/mi.zig").Mi.sp_bit != 0);
     try std.testing.expectEqual(@as(usize, 0), m.rdp.commands.items.len);
     try std.testing.expectEqual(@as(u64, 5), m.cpu.r[5]);
     return std.mem.readInt(u32, m.rsp.dmem[8..12], .big);

@@ -1,6 +1,6 @@
 //! MIPS interface interrupt bits. A masked pending bit raises Cause bit 10.
 
-const cop0_mod = @import("cop0.zig");
+const cop0_mod = @import("../cpu/cop0.zig");
 
 pub const Mi = struct {
     mode: u32 = 0,

@@ -2,23 +2,23 @@
 
 const std = @import("std");
 
-pub const cart = @import("cart.zig");
-pub const bus = @import("bus.zig");
-pub const machine = @import("machine.zig");
-pub const cpu = @import("cpu.zig");
-pub const cop0 = @import("cop0.zig");
-pub const cop1 = @import("cop1.zig");
-pub const boot = @import("boot.zig");
-pub const ai = @import("ai.zig");
-pub const save = @import("save.zig");
-pub const pi = @import("pi.zig");
-pub const si = @import("si.zig");
-pub const vi = @import("vi.zig");
-pub const mi = @import("mi.zig");
-pub const run = @import("run.zig");
-pub const tlb = @import("tlb.zig");
-pub const rsp = @import("rsp.zig");
-pub const rdp = @import("rdp.zig");
+pub const cart = @import("cart/cart.zig");
+pub const bus = @import("bus/bus.zig");
+pub const machine = @import("machine/machine.zig");
+pub const cpu = @import("cpu/cpu.zig");
+pub const cop0 = @import("cpu/cop0.zig");
+pub const cop1 = @import("cpu/cop1.zig");
+pub const boot = @import("cart/boot.zig");
+pub const ai = @import("audio/ai.zig");
+pub const save = @import("cart/save.zig");
+pub const pi = @import("bus/pi.zig");
+pub const si = @import("bus/si.zig");
+pub const vi = @import("video/vi.zig");
+pub const mi = @import("bus/mi.zig");
+pub const run = @import("machine/run.zig");
+pub const tlb = @import("cpu/tlb.zig");
+pub const rsp = @import("rsp/rsp.zig");
+pub const rdp = @import("rdp/rdp.zig");
 
 pub const Machine = machine.Machine;
 pub const Width = bus.Width;

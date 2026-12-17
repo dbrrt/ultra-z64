@@ -8,9 +8,9 @@
 //! Intensity-alpha and one 32-bit texel paint. YUV writes nothing. Fog, blend, key, and convert are stored.
 
 const std = @import("std");
-const mi_mod = @import("mi.zig");
-const machine_mod = @import("machine.zig");
-const vi_mod = @import("vi.zig");
+const mi_mod = @import("../bus/mi.zig");
+const machine_mod = @import("../machine/machine.zig");
+const vi_mod = @import("../video/vi.zig");
 
 pub const port_base: u32 = 0x04100000;
 pub const port_end: u32 = 0x04200000;

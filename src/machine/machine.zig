@@ -1,14 +1,14 @@
 const std = @import("std");
-const bus = @import("bus.zig");
-const interpreter = @import("cpu.zig");
-const ai_mod = @import("ai.zig");
-const save_mod = @import("save.zig");
-const pi_mod = @import("pi.zig");
-const si_mod = @import("si.zig");
-const vi_mod = @import("vi.zig");
-const mi_mod = @import("mi.zig");
-const rsp_mod = @import("rsp.zig");
-const rdp_mod = @import("rdp.zig");
+const bus = @import("../bus/bus.zig");
+const interpreter = @import("../cpu/cpu.zig");
+const ai_mod = @import("../audio/ai.zig");
+const save_mod = @import("../cart/save.zig");
+const pi_mod = @import("../bus/pi.zig");
+const si_mod = @import("../bus/si.zig");
+const vi_mod = @import("../video/vi.zig");
+const mi_mod = @import("../bus/mi.zig");
+const rsp_mod = @import("../rsp/rsp.zig");
+const rdp_mod = @import("../rdp/rdp.zig");
 
 pub const rdram_4mib: u32 = 0x400000;
 pub const rdram_8mib: u32 = 0x800000;

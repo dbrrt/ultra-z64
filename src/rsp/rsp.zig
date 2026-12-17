@@ -3,10 +3,10 @@
 //! A partial word merges into the bytes it covers.
 
 const std = @import("std");
-const bus = @import("bus.zig");
-const mi_mod = @import("mi.zig");
-const machine_mod = @import("machine.zig");
-const rdp_mod = @import("rdp.zig");
+const bus = @import("../bus/bus.zig");
+const mi_mod = @import("../bus/mi.zig");
+const machine_mod = @import("../machine/machine.zig");
+const rdp_mod = @import("../rdp/rdp.zig");
 const vu_mod = @import("vu.zig");
 
 pub const dmem_base: u32 = 0x04000000;

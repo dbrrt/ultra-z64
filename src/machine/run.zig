@@ -1,9 +1,9 @@
 //! Boot a cartridge and run until a vertical blank or the instruction budget.
 
 const std = @import("std");
-const boot_mod = @import("boot.zig");
+const boot_mod = @import("../cart/boot.zig");
 const machine_mod = @import("machine.zig");
-const vi_mod = @import("vi.zig");
+const vi_mod = @import("../video/vi.zig");
 
 pub const Rgba = vi_mod.Rgba;
 

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ultra64 = @import("ultra64");
-const window = @import("window.zig");
+const window = @import("host/window.zig");
 
 pub fn main(init: std.process.Init) void {
     const args = init.minimal.args.toSlice(init.arena.allocator()) catch {
@@ -191,7 +191,7 @@ fn play(
             const copy = std.heap.page_allocator.dupe(u8, picked) catch return errorLine(stderr, "error");
             if (rom_buf.ptr != rom_path.ptr) std.heap.page_allocator.free(rom_buf);
             rom_buf = copy;
-            @import("speaker.zig").reset();
+            @import("audio/speaker.zig").reset();
             continue;
         }
         return emitFrame(io, gpa, frame, out_path, false, stderr);
@@ -222,7 +222,7 @@ const Live = struct {
     }
 
     fn hear(_: *anyopaque, samples: []const u8, period: u32) void {
-        @import("speaker.zig").submit(samples, period);
+        @import("audio/speaker.zig").submit(samples, period);
     }
 
     fn pad(_: *anyopaque) ultra64.run.Pad {

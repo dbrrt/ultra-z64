@@ -1,7 +1,7 @@
 //! High-level cold boot. The caller names the chip. No boot ROM is read.
 
 const std = @import("std");
-const machine_mod = @import("machine.zig");
+const machine_mod = @import("../machine/machine.zig");
 const Machine = machine_mod.Machine;
 
 pub const Video = enum { pal, ntsc, mpal };
