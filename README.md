@@ -1,4 +1,9 @@
-<h1 align="center">ultra64</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img src="assets/logo.png" alt="ultra64" width="480">
+  </picture>
+</h1>
 
 <p align="center">
 <b>A Nintendo 64 player in Zig.</b>
