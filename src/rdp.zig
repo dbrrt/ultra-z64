@@ -42,6 +42,8 @@ const Tile = struct {
     th: u12 = 0,
     /// Set when Load Block placed this tile. The bytes stay in the order they were loaded.
     block: bool = false,
+    /// The row stride matches 16-bit pixels even though the tile says 32-bit.
+    packed16: bool = false,
 };
 
 const Bounds = struct {
@@ -443,6 +445,8 @@ fn storeTileSize(self: *Rdp, word: u64) void {
 
 fn storeTile(self: *Rdp, word: u64) void {
     const index: u3 = @truncate(word >> 24);
+    const siz: u2 = @truncate(word >> 51);
+    const line: u16 = @as(u16, @truncate(word >> 41)) & 0x1FF;
     self.tiles[index] = .{
         .format = @truncate(word >> 53),
         .size = @truncate(word >> 51),
@@ -457,6 +461,8 @@ fn storeTile(self: *Rdp, word: u64) void {
         .mirror_s = ((word >> 8) & 1) == 1,
         .mask_s = @truncate(word >> 4),
         .shift_s = @truncate(word),
+        // A 32-bit row of this width would be twice the programmed line. The line matches 16-bit pixels.
+        .packed16 = siz == 3 and self.tex_width != 0 and @as(u32, line) * 4 == self.tex_width,
     };
 }
 
@@ -1577,6 +1583,15 @@ fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
     }
     if (tile.format == 1) return null;
     if (tile.format == 0 and tile.size == 3) {
+        if (tile.packed16) {
+            const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
+            return .{
+                .r = expand5(@truncate(pix >> 11)),
+                .g = expand5(@truncate(pix >> 6)),
+                .b = expand5(@truncate(pix >> 1)),
+                .a = if (pix & 1 == 0) 0 else 255,
+            };
+        }
         if (ss < 0 or tt < 0) return null;
         if (tt > 0 and tile.line == 0) return null;
         const at = @as(u64, tile.address) * 8 + @as(u64, @intCast(tt)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(ss)) * 4;

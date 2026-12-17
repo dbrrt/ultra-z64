@@ -6,6 +6,7 @@ fn linkWindow(mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.linkFramework("AppKit", .{});
     mod.linkFramework("CoreFoundation", .{});
     mod.linkFramework("CoreGraphics", .{});
+    mod.linkFramework("AudioToolbox", .{});
 }
 
 pub fn build(b: *std.Build) void {

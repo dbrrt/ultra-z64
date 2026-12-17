@@ -71,6 +71,29 @@ fn axis(positive: bool, negative: bool) i8 {
     return if (positive) 80 else -80;
 }
 
+/// Path chosen from File → Open ROM. Valid until the next choice.
+pub fn takeRom() ?[]const u8 {
+    if (builtin.os.tag != .macos) return null;
+    return @import("window_mac.zig").takeRom();
+}
+
+pub fn inform(title: [*:0]const u8, body: [*:0]const u8) void {
+    if (builtin.os.tag != .macos) return;
+    @import("window_mac.zig").inform(title, body);
+}
+
+/// Keep an empty window up until the caller loads a cartridge. False means it was closed.
+pub fn idle() bool {
+    if (builtin.os.tag != .macos) return false;
+    const mac = @import("window_mac.zig");
+    if (!mac.alive()) {
+        var blank: [320 * 240]Pixel = undefined;
+        @memset(&blank, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
+        return showLive(&blank, 320, 240);
+    }
+    return mac.pumpFor(0.05);
+}
+
 /// Show one frame and pump the window. False means the window is gone or this system has none.
 pub fn showLive(pixels: []const Pixel, width: u32, height: u32) bool {
     if (width == 0 or height == 0 or pixels.len < width * height) return true;

@@ -19,6 +19,8 @@ pub const Host = struct {
     /// Return false to stop the run. Empty frames may be skipped by the host.
     show: *const fn (ptr: *anyopaque, pixels: []const Rgba, width: u32, height: u32) bool,
     pad: *const fn (ptr: *anyopaque) Pad,
+    /// Big-endian 16-bit stereo just copied from the cartridge. Null leaves the samples queued in the machine.
+    audio: ?*const fn (ptr: *anyopaque, samples: []const u8, period: u32) void = null,
 };
 
 pub const Outcome = struct {
@@ -89,6 +91,7 @@ pub fn watch(
         if (machine.vi.vsync != 0 and machine.vi.line >= machine.vi.vsync) {
             machine.vi.line = 0;
             seen += 1;
+            if (host) |live| feedAudio(&machine, live);
             const geo = machine.vi.geometry() catch {
                 width = 0;
                 height = 0;
@@ -131,6 +134,16 @@ pub fn watch(
         machine.vi.publish(&machine.mi, &machine.cpu.cop0);
     }
     return .{ .pixels = pixels, .width = width, .height = height, .retired = retired };
+}
+
+fn feedAudio(machine: *machine_mod.Machine, live: Host) void {
+    const hear = live.audio orelse return;
+    const n = machine.ai.used & ~@as(usize, 3);
+    if (n == 0) return;
+    hear(live.ptr, machine.ai.samples[0..n], machine.ai.period);
+    const rest = machine.ai.used - n;
+    if (rest != 0) std.mem.copyForwards(u8, machine.ai.samples[0..rest], machine.ai.samples[n..][0..rest]);
+    machine.ai.used = rest;
 }
 
 fn shedAudio(machine: *machine_mod.Machine) void {

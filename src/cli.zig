@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const ultra64 = @import("ultra64");
 const window = @import("window.zig");
 
@@ -37,9 +38,10 @@ fn run(
         return 0;
     }
     if (std.mem.eql(u8, cmd, "--help")) {
-        stdout.writeAll("ultra64 header FILE\nultra64 demo --frames 1 --window\nultra64 run FILE --frames N --out FRAME.ppm\nultra64 run FILE --frames N --window\n") catch return 1;
+        stdout.writeAll("ultra64 window\nultra64 header FILE\nultra64 demo --frames 1 --window\nultra64 run FILE --frames N --out FRAME.ppm\nultra64 run FILE --frames N --window\n") catch return 1;
         return 0;
     }
+    if (std.mem.eql(u8, cmd, "window")) return windowCommand(io, gpa, stderr);
     if (std.mem.eql(u8, cmd, "demo")) return demoCommand(io, gpa, args, stderr);
     if (std.mem.eql(u8, cmd, "run")) return runCommand(io, gpa, args, stderr);
     if (!std.mem.eql(u8, cmd, "header")) return errorLine(stderr, "unknown command");
@@ -118,42 +120,109 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stde
     if (out_path == null and !show_window) return errorLine(stderr, "missing --out or --window");
     frames = budget.frames;
     instructions = budget.instructions;
+    return play(io, gpa, args[2], identity, memory, video, frames, instructions, out_path, show_window, stderr);
+}
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(ultra64.default_limit + 1)) catch |err| {
-        const message = if (err == error.StreamTooLong) "image exceeds limit" else "cannot read file";
-        return errorLine(stderr, message);
-    };
-    defer gpa.free(bytes);
-    var image = ultra64.restore(gpa, bytes, ultra64.default_limit) catch return errorLine(stderr, "rejected image");
-    defer image.deinit(gpa);
-    var gate = Live{};
-    var frame = if (show_window)
-        ultra64.run.watch(gpa, image.bytes, identity, video, memory, frames, instructions, gate.host()) catch {
-            return errorLine(stderr, "run failed");
+fn windowCommand(io: std.Io, gpa: std.mem.Allocator, stderr: *std.Io.Writer) u8 {
+    if (builtin.os.tag != .macos) return errorLine(stderr, window.unsupported_line);
+    while (true) {
+        if (!window.idle()) return 0;
+        if (window.takeRom()) |picked| {
+            const path = std.heap.page_allocator.dupe(u8, picked) catch return errorLine(stderr, "error");
+            defer std.heap.page_allocator.free(path);
+            const budget = runBudget(true, null, null);
+            return play(io, gpa, path, 6102, ultra64.machine.rdram_4mib, .ntsc, budget.frames, budget.instructions, null, true, stderr);
         }
-    else
-        ultra64.run.launch(gpa, image.bytes, identity, video, memory, frames, instructions) catch {
-            return errorLine(stderr, "run failed");
+    }
+}
+
+fn play(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    rom: []const u8,
+    identity: u32,
+    memory: u32,
+    video: ultra64.boot.Video,
+    frames: ?u32,
+    instructions: ?u32,
+    out_path: ?[]const u8,
+    show_window: bool,
+    stderr: *std.Io.Writer,
+) u8 {
+    const rom_path = std.heap.page_allocator.dupe(u8, rom) catch return errorLine(stderr, "error");
+    defer std.heap.page_allocator.free(rom_path);
+    var rom_buf = rom_path;
+    defer if (rom_buf.ptr != rom_path.ptr) std.heap.page_allocator.free(rom_buf);
+    while (true) {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, rom_buf, gpa, .limited(ultra64.default_limit + 1)) catch |err| {
+            const message = if (err == error.StreamTooLong) "image exceeds limit" else "cannot read file";
+            if (show_window and rom_buf.ptr != rom_path.ptr) {
+                window.inform("ultra64", message);
+                std.heap.page_allocator.free(rom_buf);
+                rom_buf = rom_path;
+                continue;
+            }
+            return errorLine(stderr, message);
         };
-    defer frame.deinit(gpa);
-    if (gate.unsupported) return errorLine(stderr, window.unsupported_line);
-    return emitFrame(io, gpa, frame, out_path, false, stderr);
+        defer gpa.free(bytes);
+        var image = ultra64.restore(gpa, bytes, ultra64.default_limit) catch {
+            if (show_window and rom_buf.ptr != rom_path.ptr) {
+                window.inform("ultra64", "rejected image");
+                std.heap.page_allocator.free(rom_buf);
+                rom_buf = rom_path;
+                continue;
+            }
+            return errorLine(stderr, "rejected image");
+        };
+        defer image.deinit(gpa);
+        var gate = Live{};
+        defer if (gate.next_rom) |picked| std.heap.page_allocator.free(picked);
+        var frame = if (show_window)
+            ultra64.run.watch(gpa, image.bytes, identity, video, memory, frames, instructions, gate.host()) catch {
+                return errorLine(stderr, "run failed");
+            }
+        else
+            ultra64.run.launch(gpa, image.bytes, identity, video, memory, frames, instructions) catch {
+                return errorLine(stderr, "run failed");
+            };
+        defer frame.deinit(gpa);
+        if (gate.unsupported) return errorLine(stderr, window.unsupported_line);
+        if (gate.next_rom) |picked| {
+            const copy = std.heap.page_allocator.dupe(u8, picked) catch return errorLine(stderr, "error");
+            if (rom_buf.ptr != rom_path.ptr) std.heap.page_allocator.free(rom_buf);
+            rom_buf = copy;
+            @import("speaker.zig").reset();
+            continue;
+        }
+        return emitFrame(io, gpa, frame, out_path, false, stderr);
+    }
 }
 
 const Live = struct {
     unsupported: bool = false,
     opened: bool = false,
+    next_rom: ?[]u8 = null,
 
     fn host(self: *Live) ultra64.run.Host {
-        return .{ .ptr = self, .show = show, .pad = pad };
+        return .{ .ptr = self, .show = show, .pad = pad, .audio = hear };
     }
 
     fn show(ptr: *anyopaque, pixels: []const ultra64.run.Rgba, width: u32, height: u32) bool {
         const live: *Live = @ptrCast(@alignCast(ptr));
         const view = std.mem.bytesAsSlice(window.Pixel, std.mem.sliceAsBytes(pixels));
         const ok = window.showLive(view, width, height);
+        if (window.takeRom()) |picked| {
+            const copy = std.heap.page_allocator.dupe(u8, picked) catch return ok;
+            if (live.next_rom) |old| std.heap.page_allocator.free(old);
+            live.next_rom = copy;
+            return false;
+        }
         if (ok) live.opened = true else live.unsupported = !live.opened;
         return ok;
+    }
+
+    fn hear(_: *anyopaque, samples: []const u8, period: u32) void {
+        @import("speaker.zig").submit(samples, period);
     }
 
     fn pad(_: *anyopaque) ultra64.run.Pad {

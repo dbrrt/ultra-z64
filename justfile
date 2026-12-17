@@ -4,12 +4,12 @@
 default:
     @just --list
 
-# Build and run ultra64. With no args, open Super Mario 64. Extra args are passed through (just dev --help)
+# Build and open the window. Choose a ROM from File. Extra args are passed through (just dev --help)
 dev *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -z "{{args}}" ]; then
-        exec zig build -Doptimize=ReleaseFast run -- run "roms/Super Mario 64 (USA).z64" --cic 6102 --window
+        exec zig build -Doptimize=ReleaseFast run -- window
     fi
     exec zig build run -- {{args}}
 

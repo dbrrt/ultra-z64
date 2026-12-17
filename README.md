@@ -48,9 +48,7 @@ A checkout can use `.ultra64 = .{ .path = "../zig-ultra64" }` instead of a fetch
 
 ## Quick start
 
-Play the cartridge at `roms/Super Mario 64 (USA).z64`.
-
-Open the window
+Open the window, then choose a cartridge from File.
 
 ```bash
 just dev
@@ -60,7 +58,7 @@ just dev
 
 `header` prints the cartridge header. `demo` shows the built-in rectangle. `run` boots a file.
 
-A window with no frame count runs until you close it. A file-only run stops after 2000000 instructions. The macOS window does not play audio.
+A window with no frame count runs until you close it. A file-only run stops after 2000000 instructions. On macOS the picture fills the window. Move the pointer to the top edge, or press Escape, to show File, Settings, and Help. On macOS the window plays the cartridge audio. Settings → Audio chooses stereo, mono, the left channel, the right channel, or off.
 
 | Name | What it does |
 | --- | --- |
@@ -72,7 +70,7 @@ A window with no frame count runs until you close it. A file-only run stops afte
 | `--memory N` | Memory size in MiB |
 | `--video ntsc\|pal\|mpal` | Video standard |
 
-Arrows are the pad, WASD is the stick, X is A, C is B, Z is Z, Return is Start, Q is L, and E is R.
+Arrows are the pad, WASD is the stick, X is A, C is B, Z is Z, Return is Start, Q is L, and E is R. Escape shows the menu.
 
 ## Build from source
 
@@ -83,4 +81,4 @@ Clone the repo, then run a task.
 | `zig build test` | Run the tests |
 | `zig build run -- …` | Run the ultra64 command |
 | `zig build wasm` | Build the browser player |
-| `just rebuild` | Delete the Zig cache and open the window |
+| `just rebuild` | Delete the Zig cache and open Super Mario 64 |
