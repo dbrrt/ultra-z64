@@ -63,6 +63,8 @@ pub const Rdp = struct {
     flush: bool = false,
     start_pending: bool = false,
     pipe_busy: bool = false,
+    /// RDP cycle counter. Boot ucode reads it through SP COP0; a stuck zero makes that path DMA onto the exception vectors.
+    clock: u32 = 0,
     /// Set while the RSP is writing this register. A full sync then waits for the task-done break, so the main processor sees the signal and the display interrupt together.
     hold_dp: bool = false,
     dp_late: bool = false,
@@ -125,12 +127,19 @@ pub const Rdp = struct {
         self.words = .empty;
     }
 
-    pub fn readReg(self: *const Rdp, offset: u32) u32 {
+    pub fn readReg(self: *Rdp, offset: u32) u32 {
         return switch (offset) {
             0x00 => self.start,
             0x04 => self.end,
             0x08 => self.current,
             0x0C => self.status(),
+            0x10 => blk: {
+                self.clock +%= 1;
+                break :blk self.clock;
+            },
+            0x14 => if (self.pipe_busy) 0xFFFFFF else 0,
+            0x18 => if (self.pipe_busy) 0xFFFFFF else 0,
+            0x1C => 0,
             else => 0,
         };
     }
@@ -2047,7 +2056,8 @@ test "a triangle is traced and the main processor sees the port" {
     try std.testing.expectEqual(@as(u6, 0x08), m.rdp.commands.items[0].op);
     try std.testing.expectEqual(@as(u32, 4), m.rdp.commands.items[0].len);
     try std.testing.expectEqual(@as(u8, 0x11), m.rdram[0x80]);
-    try std.testing.expectEqual(@as(u32, 0), m.rdp.readReg(0x10));
+    try std.testing.expectEqual(@as(u32, 1), m.rdp.readReg(0x10));
+    try std.testing.expectEqual(@as(u32, 2), m.rdp.readReg(0x10));
     try std.testing.expect(m.write(.physical, span_base, .word, 0xAB) == null);
     switch (m.read(.physical, span_base, .word)) {
         .value => |value| try std.testing.expectEqual(@as(u64, 0xAB), value),

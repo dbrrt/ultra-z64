@@ -95,6 +95,30 @@ pub fn watch(
         if (machine.vi.vsync != 0 and machine.vi.line >= machine.vi.vsync) {
             machine.vi.line = 0;
             seen += 1;
+            if (seen == 800 or seen == 1200 or seen == 1500 or seen == 2000 or seen == 2500 or seen == 3000) {
+                std.debug.print(
+                    "frame={d} pc={x} stop={} cmp={x} count={x} cause={x} sr={x} mi_p={x} mi_m={x} vi_w={d} vsync={d} intr={d} origin={x} vrange={x} rsp_halt={} pi={x} si={x}\n",
+                    .{
+                        seen,
+                        machine.cpu.pc,
+                        machine.cpu.stopped,
+                        machine.cpu.cop0.compare,
+                        machine.cpu.cop0.count,
+                        machine.cpu.cop0.cause,
+                        machine.cpu.cop0.status,
+                        machine.mi.pending,
+                        machine.mi.mask,
+                        machine.vi.width,
+                        machine.vi.vsync,
+                        machine.vi.interrupt,
+                        machine.vi.origin,
+                        machine.vi.vrange,
+                        machine.rsp.halted,
+                        machine.pi.status,
+                        machine.si.status,
+                    },
+                );
+            }
             if (host) |live| feedAudio(&machine, live);
             const geo = machine.vi.geometry() catch {
                 width = 0;

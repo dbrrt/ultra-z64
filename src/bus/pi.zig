@@ -96,11 +96,21 @@ pub const Pi = struct {
             self.arm();
             return;
         }
+        // Absent disk / SRAM / Flash: finish with the error bit so the game can tell the window
+        // is empty, but still raise the PI interrupt. OoT softlocks after the N if the 32 KiB
+        // probe at 0x08000000 never completes.
+        if (cart_addr >= 0x05000000 and @as(u64, cart_addr) + len <= 0x08020000) {
+            if (to_rdram) @memset(rdram[dram..][0..len], 0);
+            self.status |= 4;
+            self.arm();
+            return;
+        }
         self.status |= 4;
     }
 
     fn arm(self: *Pi) void {
-        self.status = (self.status & ~@as(u32, 0xD)) | 1;
+        // Keep bit 2 (error) if the caller set it; clear IO busy leftovers other than error.
+        self.status = (self.status & ~@as(u32, 0x9)) | 1;
         self.remain = completion;
     }
 
@@ -148,6 +158,23 @@ test "a 32-byte cartridge copy matches and a misaligned dram address errors" {
     try stdExpect(pi.write(0x0C, 31, &rdram, &cart, &save));
     try stdEqualInt(before, rdram[0x1004]);
     try stdEqualInt(4, pi.status & 4);
+}
+
+test "an absent save window DMA finishes with error and interrupt" {
+    var cart: [4]u8 = .{ 0, 0, 0, 0 };
+    var rdram: [0x9000]u8 = @splat(0x5E);
+    var pi = Pi{};
+    var save = save_mod.Save{};
+    pi.dram = 0x1000;
+    pi.cart = save_mod.sram_base;
+    try stdExpect(pi.write(0x0C, 0x7FFF, &rdram, &cart, &save));
+    try stdEqualInt(0, rdram[0x1000]);
+    try stdEqualInt(0, rdram[0x1000 + 0x7FFF]);
+    try stdEqualInt(5, pi.status & 0xF); // busy + error
+    var left: u32 = Pi.completion;
+    while (left > 1) : (left -= 1) try stdExpect(!pi.retire());
+    try stdExpect(pi.retire());
+    try stdEqualInt(0xC, pi.status & 0xF); // interrupt + error
 }
 
 fn stdExpect(ok: bool) !void {

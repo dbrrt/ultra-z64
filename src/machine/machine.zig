@@ -604,7 +604,8 @@ test "one byte of each save kind reads back and an unknown kind changes nothing"
 
     var eeprom: [save_mod.eeprom_len]u8 = @splat(0x11);
     try machine.attachSave(1, &eeprom);
-    const write_frame = [_]u8{ 10, 1, 0x05, 0, 0xA5, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE };
+    // EEPROM sits on joybus channel 4 after four empty controller slots.
+    const write_frame = [_]u8{ 0, 0, 0, 0, 10, 1, 0x05, 0, 0xA5, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE };
     for (write_frame, 0..) |byte, index| {
         try std.testing.expect(machine.write(.physical, 0x1FC007C0 + index, .byte, byte) == null);
     }
@@ -613,12 +614,12 @@ test "one byte of each save kind reads back and an unknown kind changes nothing"
     try std.testing.expectEqual(@as(u8, 0), eeprom[1]);
     try std.testing.expectEqual(@as(u8, 0x11), eeprom[8]);
     try std.testing.expectEqual(@as(u8, 0), machine.si.ram[63]);
-    const read_frame = [_]u8{ 2, 8, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE };
+    const read_frame = [_]u8{ 0, 0, 0, 0, 2, 8, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE };
     for (read_frame, 0..) |byte, index| {
         try std.testing.expect(machine.write(.physical, 0x1FC007C0 + index, .byte, byte) == null);
     }
     try std.testing.expect(machine.write(.physical, 0x1FC007FF, .byte, 1) == null);
-    try std.testing.expectEqual(@as(u8, 0xA5), machine.si.ram[4]);
+    try std.testing.expectEqual(@as(u8, 0xA5), machine.si.ram[8]);
     try std.testing.expectEqual(@as(u64, 0), machine.cpu.cop0.count);
 
     const sram = try allocator.alloc(u8, save_mod.sram_len);

@@ -76,16 +76,17 @@ pub fn runJoybus(ram: *[64]u8, ports: *const [4]Port, save: *save_mod.Save) void
         const command_at = index + 2;
         if (command_at + send > 63) break;
         const response_at = command_at + send;
-        if (index > 0 and ram[index - 1] == 0xFF and send == 1 and receive >= 3 and ram[command_at] == 0 and response_at + 3 <= 64 and (save.kind == .none or save.kind == .eeprom)) {
-            ram[response_at] = 0x80;
-            ram[response_at + 1] = 0;
-            ram[response_at + 2] = 0;
-            channel += 1;
-            index = response_at + receive;
-            continue;
-        }
-        if ((save.kind == .eeprom or save.kind == .none) and (send == 2 or send == 10) and (ram[command_at] == 0x04 or ram[command_at] == 0x05)) {
-            save.eepromCommand(ram, index);
+        // Channel 4 is the cartridge EEPROM. Controllers are 0–3.
+        if (channel == 4 and (save.kind == .eeprom or save.kind == .none)) {
+            if (send == 1 and receive >= 3 and response_at + 3 <= 64 and (ram[command_at] == 0 or ram[command_at] == 0xFF)) {
+                ram[response_at] = 0x00;
+                ram[response_at + 1] = 0x80;
+                ram[response_at + 2] = 0;
+            } else if ((send == 2 or send == 10) and (ram[command_at] == 0x04 or ram[command_at] == 0x05)) {
+                save.eepromCommand(ram, index);
+            } else {
+                ram[index + 1] |= 0x40;
+            }
         } else if (channel >= ports.len or !ports[channel].present) {
             ram[index + 1] |= 0x80;
         } else if (send == 0) {
@@ -94,7 +95,7 @@ pub fn runJoybus(ram: *[64]u8, ports: *const [4]Port, save: *save_mod.Save) void
             0x00, 0xFF => if (receive >= 3 and response_at + 3 <= 64) {
                 ram[response_at] = 0x05;
                 ram[response_at + 1] = 0;
-                ram[response_at + 2] = 0;
+                ram[response_at + 2] = 0x02; // pak absent
             },
             0x01 => if (receive >= 4 and response_at + 4 <= 64) {
                 const port = ports[channel];
@@ -102,6 +103,14 @@ pub fn runJoybus(ram: *[64]u8, ports: *const [4]Port, save: *save_mod.Save) void
                 ram[response_at + 1] = @truncate(port.buttons);
                 ram[response_at + 2] = @bitCast(port.x);
                 ram[response_at + 3] = @bitCast(port.y);
+            },
+            // No accessory: answer with inverted CRC so the game does not take a bus error.
+            0x02 => if (receive >= 1 and response_at + receive <= 64) {
+                @memset(ram[response_at..][0..receive], 0);
+                if (receive >= 33) ram[response_at + 32] = 0xFF;
+            },
+            0x03 => if (receive >= 1 and response_at < 64) {
+                ram[response_at] = 0xFF;
             },
             else => ram[index + 1] |= 0x40,
         }
@@ -150,7 +159,7 @@ test "a reset answers the controller type and does not set an error" {
     var save = save_mod.Save{};
     runJoybus(&ram, &ports, &save);
     try @import("std").testing.expect(ram[2] & 0xC0 == 0);
-    try @import("std").testing.expectEqualSlices(u8, &.{ 0x05, 0x00, 0x00 }, ram[4..7]);
+    try @import("std").testing.expectEqualSlices(u8, &.{ 0x05, 0x00, 0x02 }, ram[4..7]);
 }
 
 test "a pad read returns A and the stick, and an empty port sets no-device" {
@@ -174,26 +183,34 @@ test "a pad read returns A and the stick, and an empty port sets no-device" {
 
 test "an eeprom status block answers 4K and a blank read returns FF" {
     var status: [64]u8 = @splat(0);
-    status[0] = 0xFF;
-    status[1] = 1;
-    status[2] = 3;
-    status[3] = 0;
-    status[8] = 0xFE;
+    // Four channel skips put the probe on cartridge channel 4.
+    const eeprom_probe = [_]u8{ 0x00, 0x00, 0x00, 0x00, 0xFF, 0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF, 0xFE };
+    @memcpy(status[0..eeprom_probe.len], &eeprom_probe);
     status[63] = 1;
     var save = save_mod.Save{};
     var ports: [4]Port = @splat(.{});
     runJoybus(&status, &ports, &save);
-    try @import("std").testing.expectEqualSlices(u8, &.{ 0x80, 0x00, 0x00 }, status[4..7]);
+    try @import("std").testing.expectEqualSlices(u8, &.{ 0x00, 0x80, 0x00 }, status[8..11]);
 
     var read: [64]u8 = @splat(0);
-    read[0] = 2;
-    read[1] = 8;
-    read[2] = 0x04;
-    read[3] = 0;
-    read[12] = 0xFE;
+    const eeprom_read = [_]u8{ 0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x04, 0x00 };
+    @memcpy(read[0..eeprom_read.len], &eeprom_read);
+    read[16] = 0xFE;
     read[63] = 1;
     runJoybus(&read, &ports, &save);
-    try @import("std").testing.expect(read[1] & 0x40 == 0);
+    try @import("std").testing.expect(read[5] & 0x40 == 0);
     const blank: [8]u8 = @splat(0xFF);
-    try @import("std").testing.expectEqualSlices(u8, &blank, read[4..12]);
+    try @import("std").testing.expectEqualSlices(u8, &blank, read[8..16]);
+}
+
+test "a padded controller info probe is not answered as EEPROM" {
+    var ram: [64]u8 = @splat(0);
+    const probe = [_]u8{ 0xFF, 0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF, 0xFE };
+    @memcpy(ram[0..probe.len], &probe);
+    ram[63] = 1;
+    var ports: [4]Port = @splat(.{});
+    ports[0] = .{ .present = true };
+    var save = save_mod.Save{};
+    runJoybus(&ram, &ports, &save);
+    try @import("std").testing.expectEqualSlices(u8, &.{ 0x05, 0x00, 0x02 }, ram[4..7]);
 }
