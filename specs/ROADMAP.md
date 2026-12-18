@@ -1403,6 +1403,33 @@ If Load Tile changes the logo metrics, a fixture pins that class.
 If unchanged, ROADMAP notes N metrics unchanged and Round 22 starts
 from the next RDP edge (line/stride, then combiner / filter).
 
+### 109 — Load Block intensity-16
+
+Load Block accepts an intensity-16 texture image and copies using the
+image size even when the destination tile format differs.
+
+Exit test: bytes `0xAB` `0xCD` land at the start of texture memory.
+
+### 110 — OoT N
+
+OoT Europe remasure after intensity-16 Load Block: 320×285, 1183
+nonzero, first nonzero (91, 91) = (214, 165, 49). Unique colors 129.
+
+### 111 — N delta
+
+Nonzero count unchanged at 1183; first-pixel color class recorded in
+the 110 contract. Round 23 starts from combiner / filter and Paper
+Mario RDP edges (prim fill, multi-row CI4).
+
+### 112 — Prim fill and multi-row CI4
+
+Fill Rectangle with a non-environment combine still paints the
+primitive color. Multi-row CI4 Load Tile loads as eight-bit and
+samples as four-bit. Paper Mario speech-box backs and bubble tiles.
+
+Exit test: non-environment combine fill is red; multi-row CI4 paints
+palette 0 red and 1 green and keeps both TMEM rows.
+
 ### 092 — PI wait
 
 The bytes of a successful copy are in place when the length write
@@ -1462,4 +1489,4 @@ section when the constitution currently excludes it.
 
 ## Active feature
 
-`specs/108-n-delta`. Waves 001 through 108 are implemented.
+`specs/112-prim-ci4`. Waves 001 through 112 are implemented.

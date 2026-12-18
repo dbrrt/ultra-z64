@@ -844,20 +844,25 @@ fn nudge(edge_v: i64, slope: i64, shift: i64) i64 {
     return edge_v + @divFloor(slope * shift, 4);
 }
 
-/// A clear texel is not painted when alpha compare is on, or when coverage comes from the texel alpha. Intensity texels have no alpha channel.
+/// A clear texel is not painted when alpha compare is on, coverage comes from the texel alpha,
+/// or alpha selects coverage. Intensity texels have no alpha channel.
 fn rejectsClear(modes: u64, alpha: u8, has_alpha: bool) bool {
     if (alpha != 0 or !has_alpha) return false;
     if ((modes & 1) != 0) return true;
-    return (modes & (@as(u64, 1) << 12)) != 0;
+    // Bit 12 CVG_X_ALPHA, bit 13 ALPHA_CVG_SEL — Paper Mario logo / TEX_EDGE sprites.
+    return (modes & (@as(u64, 0x3) << 12)) != 0;
 }
 
-/// One-cycle blend of incoming color with the pixel already stored. The sources are incoming, its alpha, memory, and one minus that alpha.
+/// Blend incoming color with the pixel already stored. Matches the common XLU mux, and also
+/// force-blend modes that Paper Mario uses for translucent paper (otherwise a=0 chroma paints).
 fn blendOver(modes: u64, src: Rgb, dst: Rgb) Rgb {
     const color_in: u2 = @truncate(modes >> 30);
     const alpha_in: u2 = @truncate(modes >> 26);
     const color_mem: u2 = @truncate(modes >> 22);
     const alpha_mem: u2 = @truncate(modes >> 18);
-    if (!(color_in == 0 and alpha_in == 0 and color_mem == 1 and alpha_mem == 0)) return src;
+    const force = (modes & (@as(u64, 1) << 14)) != 0;
+    const xlu = color_in == 0 and alpha_in == 0 and color_mem == 1 and alpha_mem == 0;
+    if (!xlu and !force) return src;
     const a: u16 = src.a;
     if (a >= 255) return src;
     if (a == 0) return dst;
@@ -1177,7 +1182,28 @@ fn lane16(word: u64, shift: u6) i32 {
 
 fn primRgb(self: *const Rdp) Rgb {
     if (!self.prim_set) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    return .{ .r = self.prim_r, .g = self.prim_g, .b = self.prim_b, .a = 255 };
+    return .{ .r = self.prim_r, .g = self.prim_g, .b = self.prim_b, .a = self.prim_a };
+}
+
+/// Shade for a texture rectangle: primitive when set, otherwise opaque white.
+fn rectShade(self: *const Rdp) Rgb {
+    if (self.prim_set) return primRgb(self);
+    return oneColor();
+}
+
+/// Apply the combiner to a rectangle texel. Without a combine word the texel is painted as-is.
+fn rectPixel(self: *const Rdp, texel: Rgb) Rgb {
+    if (!self.combine_set) return texel;
+    // Exact modulate-by-primitive word keeps the historical >> 8 channel scale.
+    if (self.combine == combine_mod and self.prim_set) {
+        return .{
+            .r = @intCast((@as(u16, texel.r) * self.prim_r) >> 8),
+            .g = @intCast((@as(u16, texel.g) * self.prim_g) >> 8),
+            .b = @intCast((@as(u16, texel.b) * self.prim_b) >> 8),
+            .a = texel.a,
+        };
+    }
+    return mixedColor(self, texel, rectShade(self));
 }
 
 fn shiftTexel(coord: i32, shift: u4) i32 {
@@ -1187,8 +1213,21 @@ fn shiftTexel(coord: i32, shift: u4) i32 {
 }
 
 fn gameCoord(coord: i32, mask: u4, mirror: bool, clamp_edge: bool, lo: u12, hi: u12) ?i32 {
-    // Clamp is the tile edge. A mask without clamp wraps, so a coordinate past the face must not come back as the mouth.
-    if (clamp_edge) return clamped(coord, lo, hi, true);
+    // Clamp is the tile edge. Wrap uses mirror/mask. Both set: clamp only (no mirror), then
+    // mask the address so CI atlas tiles still hit TMEM while curtain mirror does not sawtooth.
+    const start: i32 = @intCast(lo >> 2);
+    const end: i32 = @intCast(hi >> 2);
+    if (clamp_edge) {
+        if (end < start) return null;
+        var c = coord;
+        if (c < start) c = start;
+        if (c > end) c = end;
+        if (mask != 0) {
+            const bits: i32 = (@as(i32, 1) << @intCast(mask)) - 1;
+            return c & bits;
+        }
+        return c;
+    }
     if (mask != 0) {
         const size: i32 = @as(i32, 1) << @intCast(mask);
         if (!mirror) return @mod(coord, size);
@@ -1197,41 +1236,16 @@ fn gameCoord(coord: i32, mask: u4, mirror: bool, clamp_edge: bool, lo: u12, hi: 
         if (wrapped >= size) return period - 1 - wrapped;
         return wrapped;
     }
-    const start: i32 = @intCast(lo >> 2);
-    const end: i32 = @intCast(hi >> 2);
-    if (coord < 0) return start;
-    if (end > start and coord > end) return end;
-    return coord;
+    var c = coord;
+    if (c < 0) c = start;
+    if (end > start and c > end) c = end;
+    return c;
 }
 
 fn gameTexel(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
     const tt = gameCoord(t, tile.mask_t, tile.mirror_t, tile.clamp_t, tile.tl, tile.th) orelse return null;
-    const raw_s = gameCoord(s, tile.mask_s, tile.mirror_s, tile.clamp_s, tile.sl, tile.sh) orelse return null;
-    const ss = raw_s;
-    if (tile.format == 0 and tile.size == 2) {
-        const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
-        return .{
-            .r = expand5(@truncate(pix >> 11)),
-            .g = expand5(@truncate(pix >> 6)),
-            .b = expand5(@truncate(pix >> 1)),
-            .a = if (pix & 1 == 0) 0 else 255,
-        };
-    }
-    if (tile.format == 2 and tile.size == 1) {
-        const at = byteAt(tile, ss, tt) orelse return null;
-        const index: u32 = self.tmem[at];
-        if (index >= self.tlut_len) return null;
-        const off = 2048 + index * 2;
-        if (off + 2 > self.tmem.len) return null;
-        const pix = std.mem.readInt(u16, self.tmem[off..][0..2], .big);
-        return .{
-            .r = expand5(@truncate(pix >> 11)),
-            .g = expand5(@truncate(pix >> 6)),
-            .b = expand5(@truncate(pix >> 1)),
-            .a = if (pix & 1 == 0) 0 else 255,
-        };
-    }
-    return taken(self, tile, ss, tt);
+    const ss = gameCoord(s, tile.mask_s, tile.mirror_s, tile.clamp_s, tile.sl, tile.sh) orelse return null;
+    return decodeTexel(self, tile, ss, tt);
 }
 
 fn paintTriangle(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
@@ -1328,6 +1342,8 @@ fn paint(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const kind: u2 = @truncate(self.modes >> 52);
     if (kind == 1) {
         if (op == 0x36 and (self.modes & (1 << 6)) != 0) return primitive(self, words[0], rdram);
+        // One-cycle texture rectangles (Paper Mario paper sprites, HUD, and the wave 028 pin).
+        if (op == 0x24 or op == 0x25) return copy(self, op, words, rdram);
         return;
     }
     if (!self.color_set) return;
@@ -1370,22 +1386,23 @@ fn fill(self: *Rdp, word: u64, rdram: []u8) Error!void {
 const combine_env: u64 = 0xFCFFFFFF_FFFEFB7D;
 const combine_mod: u64 = 0xFC41C683_FF8FFFFF;
 
-fn rectRgb(self: *const Rdp) Error!?[3]u8 {
-    if (self.combine_set) {
-        if (self.combine != combine_env or !self.env_set) return error.Refused;
-        return .{ self.env_r, self.env_g, self.env_b };
+fn rectColor(self: *const Rdp) ?Rgb {
+    // Environment combine keeps the historical env pin. Any other combine (G_CC_PRIMITIVE
+    // included) uses the primitive — Paper Mario speech-box fills set that word first.
+    if (self.combine_set and self.combine == combine_env and self.env_set) {
+        return .{ .r = self.env_r, .g = self.env_g, .b = self.env_b, .a = self.env_a };
     }
     if (!self.prim_set) return null;
-    return .{ self.prim_r, self.prim_g, self.prim_b };
+    return primRgb(self);
 }
 
 fn primitive(self: *Rdp, word: u64, rdram: []u8) Error!void {
     if (self.color_format != 0 or self.color_size != 2) return error.Refused;
-    const rgb = try rectRgb(self) orelse return;
-    const flat = pack555(rgb[0], rgb[1], rgb[2]);
-    const blend = (self.modes & (1 << 6)) != 0;
+    const src = rectColor(self) orelse return;
     const bounds = covered(word) orelse return;
     if (!try fits(self, bounds, 2, rdram.len)) return error.Refused;
+    // Image-read without an XLU/force mux still half-blends, matching the older pin.
+    const use_half = (self.modes & (1 << 6)) != 0 and !blendUsesAlpha(self.modes);
     var y = bounds.uly;
     while (y <= bounds.lry) : (y += 1) {
         var x = bounds.ulx;
@@ -1393,19 +1410,34 @@ fn primitive(self: *Rdp, word: u64, rdram: []u8) Error!void {
             if (!inside(self, x, y)) continue;
             if (!nearer(self, x, y, rdram)) continue;
             const at = dest(self, x, y, 2, rdram.len).?;
-            const color = if (blend)
-                halfBlend(rgb[0], rgb[1], rgb[2], std.mem.readInt(u16, rdram[at..][0..2], .big))
-            else
-                flat;
-            std.mem.writeInt(u16, rdram[at..][0..2], color, .big);
+            if (use_half) {
+                const color = halfBlend(src.r, src.g, src.b, std.mem.readInt(u16, rdram[at..][0..2], .big));
+                std.mem.writeInt(u16, rdram[at..][0..2], color, .big);
+            } else if (blendUsesAlpha(self.modes)) {
+                writeRgb(self.modes, src, rdram, at, false);
+            } else {
+                // Opaque fill keeps the 1-bit alpha clear, matching the historical RGB555 pin.
+                std.mem.writeInt(u16, rdram[at..][0..2], pack555(src.r, src.g, src.b), .big);
+            }
         }
     }
 }
 
+fn blendUsesAlpha(modes: u64) bool {
+    const color_in: u2 = @truncate(modes >> 30);
+    const alpha_in: u2 = @truncate(modes >> 26);
+    const color_mem: u2 = @truncate(modes >> 22);
+    const alpha_mem: u2 = @truncate(modes >> 18);
+    const force = (modes & (@as(u64, 1) << 14)) != 0;
+    const xlu = color_in == 0 and alpha_in == 0 and color_mem == 1 and alpha_mem == 0;
+    return xlu or force;
+}
+
 fn nearer(self: *Rdp, x: i32, y: i32, rdram: []u8) bool {
     if ((self.modes & (1 << 4)) == 0) return true;
-    if (!self.z_set or self.z_size != 2) return false;
-    const at = imageByte(self.z_addr, self.z_width, x, y, 2, rdram.len) orelse return false;
+    // No depth image yet: still paint. Rejecting here dropped Paper Mario sprites.
+    if (!self.z_set or self.z_size != 2) return true;
+    const at = imageByte(self.z_addr, self.z_width, x, y, 2, rdram.len) orelse return true;
     const old = std.mem.readInt(u16, rdram[at..][0..2], .big);
     if (self.prim_z >= old) return false;
     if ((self.modes & (1 << 5)) != 0) std.mem.writeInt(u16, rdram[at..][0..2], self.prim_z, .big);
@@ -1444,7 +1476,8 @@ const Rgb = struct { r: u8, g: u8, b: u8, a: u8 };
 fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     if (words.len < 2) return error.Short;
     if (self.color_format != 0) return error.Refused;
-    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1) return error.Refused;
+    // Z-compare / image-read used to soft-refuse the whole blit. Paper Mario paper sprites
+    // enable Z; paint them and honor nearer() when the compare bit is set.
     const tile = self.tiles[@as(u3, @truncate(words[0] >> 24))];
     if (!acceptedRect(tile)) return maskedRect(self, op, words, rdram);
     if (self.color_size != 2 and self.color_size != 3) return error.Refused;
@@ -1455,13 +1488,34 @@ fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const t_raw: u16 = @truncate(second >> 32);
     const dsdx: u16 = @truncate(second >> 16);
     const dtdy: u16 = @truncate(second);
-    const s_step: i32 = if (dsdx == 0x1000) 1 else if (dsdx == 0x2000 and self.color_size == 2 and tile.format == 0) 2 else return error.Refused;
-    if (dtdy != 0x0400) return error.Refused;
+    // Copy-mode lists use 0x1000 (4 texels/clock = 1 texel/pixel here) and inclusive edges.
+    // One-cycle lists use 0x400 (1.0 in s5.10) and exclusive right/bottom edges — Paper Mario sprites.
+    // Other s5.10 rates in 1-cycle (scaled paper characters) go through the general sampler.
+    const cycle: u2 = @truncate(self.modes >> 52);
+    const unit_step = dsdx == 0x400;
+    const s_step: i32 = if (dsdx == 0x1000 or unit_step)
+        1
+    else if (dsdx == 0x2000 and self.color_size == 2 and tile.format == 0)
+        2
+    else if (cycle == 1)
+        return maskedRect(self, op, words, rdram)
+    else
+        return error.Refused;
+    if (dtdy != 0x0400) {
+        if (cycle == 1) return maskedRect(self, op, words, rdram);
+        return error.Refused;
+    }
     if ((s_raw & 0x801F) != 0 or (t_raw & 0x801F) != 0) return error.Refused;
     const s0: i32 = @intCast((s_raw >> 5) & 0x3FF);
     const t0: i32 = @intCast((t_raw >> 5) & 0x3FF);
     const flip = op == 0x25;
-    const bounds = covered(words[0]) orelse return;
+    var bounds = covered(words[0]) orelse return;
+    // One-cycle step 1.0 uses exclusive edges. Copy-style 0x1000 stays inclusive.
+    if (unit_step) {
+        if (bounds.lrx <= bounds.ulx or bounds.lry <= bounds.uly) return;
+        bounds.lrx -= 1;
+        bounds.lry -= 1;
+    }
     const bpp: u32 = if (wide) 4 else 2;
     const has_alpha = tile.format != 4;
     if (!try fits(self, bounds, bpp, rdram.len)) return error.Refused;
@@ -1479,15 +1533,12 @@ fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
         var x = bounds.ulx;
         while (x <= bounds.lrx) : (x += 1) {
             if (!inside(self, x, y)) continue;
-            var texel = taken(self, tile, texelS(flip, s0, x, y, bounds, s_step), texelT(flip, t0, x, y, bounds)) orelse return error.Refused;
-            if (rejectsClear(self.modes, texel.a, has_alpha)) continue;
-            if (self.combine_set and self.combine == combine_mod and self.prim_set) {
-                texel.r = @intCast((@as(u16, texel.r) * self.prim_r) >> 8);
-                texel.g = @intCast((@as(u16, texel.g) * self.prim_g) >> 8);
-                texel.b = @intCast((@as(u16, texel.b) * self.prim_b) >> 8);
-            }
+            if (!nearer(self, x, y, rdram)) continue;
+            const texel = taken(self, tile, texelS(flip, s0, x, y, bounds, s_step), texelT(flip, t0, x, y, bounds)) orelse return error.Refused;
+            const rgb = rectPixel(self, texel);
+            if (rejectsClear(self.modes, rgb.a, has_alpha)) continue;
             const at = dest(self, x, y, bpp, rdram.len).?;
-            writeRgb(self.modes, texel, rdram, at, wide);
+            writeRgb(self.modes, rgb, rdram, at, wide);
         }
     }
 }
@@ -1504,7 +1555,13 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const dsdx = sext16(@truncate(second >> 16));
     const dtdy = sext16(@truncate(second));
     const flip = op == 0x25;
-    const bounds = covered(words[0]) orelse return;
+    var bounds = covered(words[0]) orelse return;
+    // One-cycle lists use exclusive edges (any s5.10 step). Copy mode stays inclusive.
+    if (@as(u2, @truncate(self.modes >> 52)) == 1 or dsdx == 0x400) {
+        if (bounds.lrx <= bounds.ulx or bounds.lry <= bounds.uly) return;
+        bounds.lrx -= 1;
+        bounds.lry -= 1;
+    }
     const has_alpha = tile.format != 4;
     const wide = self.color_size == 3;
     const bpp: u32 = if (wide) 4 else 2;
@@ -1514,6 +1571,7 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
         var x = bounds.ulx;
         while (x <= bounds.lrx) : (x += 1) {
             if (!inside(self, x, y)) continue;
+            if (!nearer(self, x, y, rdram)) continue;
             const across: i32 = if (flip) y - bounds.uly else x - bounds.ulx;
             const down: i32 = if (flip) x - bounds.ulx else y - bounds.uly;
             // Copy mode counts dsdx in groups of four 16-bit texels, so 0x1000 is one texel.
@@ -1521,9 +1579,10 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
             const s_coord = shiftTexel(((s_raw << 5) + across * s_pix) >> 10, tile.shift_s);
             const t_coord = shiftTexel(((t_raw << 5) + down * dtdy) >> 10, tile.shift_t);
             const texel = gameTexel(self, tile, s_coord, t_coord) orelse continue;
-            if (rejectsClear(self.modes, texel.a, has_alpha)) continue;
+            const rgb = rectPixel(self, texel);
+            if (rejectsClear(self.modes, rgb.a, has_alpha)) continue;
             const at = dest(self, x, y, bpp, rdram.len) orelse continue;
-            writeRgb(self.modes, texel, rdram, at, wide);
+            writeRgb(self.modes, rgb, rdram, at, wide);
         }
     }
 }
@@ -1534,10 +1593,29 @@ fn sext16(value: u16) i32 {
 }
 
 fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
-    const ss = clamped(s, tile.sl, tile.sh, tile.clamp_s) orelse return null;
-    const tt = clamped(t, tile.tl, tile.th, tile.clamp_t) orelse return null;
+    // Copy rectangles have no mask in this path; gameCoord still forces clamp when mask is 0.
+    const ss = gameCoord(s, 0, false, tile.clamp_s, tile.sl, tile.sh) orelse return null;
+    const tt = gameCoord(t, 0, false, tile.clamp_t, tile.tl, tile.th) orelse return null;
+    return decodeTexel(self, tile, ss, tt);
+}
+
+fn decodeTexel(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
     if (tile.format == 0 and tile.size == 2) {
-        const pix = sample(&self.tmem, tile, ss, tt) orelse return null;
+        const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
+        return .{
+            .r = expand5(@truncate(pix >> 11)),
+            .g = expand5(@truncate(pix >> 6)),
+            .b = expand5(@truncate(pix >> 1)),
+            .a = if (pix & 1 == 0) 0 else 255,
+        };
+    }
+    if (tile.format == 2 and tile.size == 1) {
+        const at = byteAt(tile, ss, tt) orelse return null;
+        const index: u32 = self.tmem[at];
+        if (index >= self.tlut_len) return null;
+        const off = 2048 + index * 2;
+        if (off + 2 > self.tmem.len) return null;
+        const pix = std.mem.readInt(u16, self.tmem[off..][0..2], .big);
         return .{
             .r = expand5(@truncate(pix >> 11)),
             .g = expand5(@truncate(pix >> 6)),
@@ -1582,7 +1660,7 @@ fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
         };
     }
     if (tile.format == 3 and tile.size == 2) {
-        const pix = sample(&self.tmem, tile, ss, tt) orelse return null;
+        const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
         const intensity: u8 = @truncate(pix >> 8);
         return .{ .r = intensity, .g = intensity, .b = intensity, .a = @truncate(pix) };
     }
@@ -2423,6 +2501,23 @@ test "a one-cycle texture rectangle is presented" {
     try runList(&wide, 0, &stepped);
     try std.testing.expectEqual(@as(u8, 0x5E), wide.rdram[0x1000]);
     try std.testing.expect(!wide.cpu.stopped);
+
+    // s5.10 step 1.0 (0x400) uses exclusive edges (1-cycle). LRX/LRY are one past the last pixel.
+    var unit = try fresh();
+    defer unit.deinit();
+    for (texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, unit.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    var fine = one_cycle_rect;
+    fine[6] = 0x2401000400000000;
+    fine[7] = 0x0000000004000400;
+    try runList(&unit, 0, &fine);
+    var fine_row: [8]vi_mod.Rgba = undefined;
+    try show(&unit, 0x1000, 8, 1, false, &fine_row);
+    try expectPixel(fine_row[0], 255, 0, 0, 0);
+    try expectPixel(fine_row[1], 0, 255, 0, 0);
+    try expectPixel(fine_row[2], 0, 0, 255, 0);
+    try expectPixel(fine_row[3], 255, 255, 255, 255);
 }
 
 test "a wide perspective divide matches the full product" {
@@ -2453,6 +2548,12 @@ test "a clamped mask stays on the tile" {
     try std.testing.expectEqual(@as(?i32, 0), gameCoord(-11, 5, false, true, 0, hi));
     try std.testing.expectEqual(@as(?i32, 22), gameCoord(22, 5, false, true, 0, hi));
     try std.testing.expectEqual(@as(?i32, 21), gameCoord(-11, 5, false, false, 0, hi));
+    // Clamp then mask (no mirror): address stays in the mask window.
+    const wide: u12 = 63 << 2;
+    try std.testing.expectEqual(@as(?i32, 8), gameCoord(40, 5, true, true, 0, wide));
+    try std.testing.expectEqual(@as(?i32, 31), gameCoord(100, 5, true, true, 0, wide));
+    // Mirror without clamp still wraps inside the mask period.
+    try std.testing.expectEqual(@as(?i32, 23), gameCoord(40, 5, true, false, 0, wide));
 }
 
 test "clamp repeats the edge texel" {
@@ -2491,7 +2592,8 @@ test "clamp repeats the edge texel" {
         0x3510020000000000,
         0x3300000000001000,
         0x3510020000000010,
-        0x2400800000000000,
+        // dsdx 0x400 uses exclusive edges; LRX/LRY sit one past the last painted pixel.
+        0x2400C00400000000,
         0x0000000004000400,
     });
     try show(&wrapped, 0x1000, 8, 1, false, &row);
@@ -3169,6 +3271,68 @@ test "shade alpha keeps the texel instead of black" {
     const unlit = Rgb{ .r = 255, .g = 255, .b = 255, .a = 0 };
     const blank = mixedColor(&m.rdp, red, unlit);
     try std.testing.expectEqual(@as(u8, 0), blank.r);
+}
+
+test "force-blend leaves a clear texel unpainted" {
+    const kept = blendOver(@as(u64, 1) << 14, .{ .r = 40, .g = 90, .b = 0, .a = 0 }, .{ .r = 0, .g = 255, .b = 0, .a = 255 });
+    try std.testing.expectEqual(@as(u8, 0), kept.r);
+    try std.testing.expectEqual(@as(u8, 255), kept.g);
+    try std.testing.expect(rejectsClear(@as(u64, 1) << 13, 0, true));
+    try std.testing.expect(!rejectsClear(0, 0, true));
+}
+
+test "a primitive fill keeps painting when combine is not environment" {
+    // Paper Mario speech-box backs set G_CC_PRIMITIVE then FillRectangle. Refusing that
+    // combine left the rectangle empty under the CI4 bubble.
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        // Non-environment combine word (modulate-shaped); prim supplies the color.
+        combine_mod,
+        0x3A000000FF0000FF,
+        0x3601C01C00000000,
+    });
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+}
+
+test "a multi-row color-index tile loads as eight-bit then samples as four-bit" {
+    // gDPLoadTextureTile_4b: texture image and load tile are CI 8-bit; render tile is CI 4-bit.
+    var m = try fresh();
+    defer m.deinit();
+    // Two rows, eight CI4 texels: nibbles packed as 0x01 0x23 0x45 0x67 / 0x89 0xAB 0xCD 0xEF.
+    @memcpy(m.rdram[0x800..][0..8], &[_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF });
+    std.mem.writeInt(u16, m.rdram[0x900..][0..2], 0xF800, .big); // index 0 red
+    std.mem.writeInt(u16, m.rdram[0x902..][0..2], 0x07C0, .big); // index 1 green
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        // TLUT (RGBA16)
+        0x3D10000000000900,
+        0x3000000000004000,
+        // Load as CI8, width 4 (eight 4-bit texels → four bytes per row), two rows.
+        0x3D48000300000800,
+        0x3548020000000000,
+        // Macro corners: (uls/lrs)<<1 in 10.2 → 0 and 14 for eight CI4; t 0..1 → lrt field 4.
+        0x340000000000E004,
+        // Render tile: CI4, line 1, clamp, mask 3.
+        0x354002000008C230,
+        0x320000000001C004,
+        // Exclusive 8 by 2 texrect (1-cycle step 1.0).
+        0x2402000800000000,
+        0x0000000004000400,
+    });
+    var pixels: [16]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 2, false, &pixels);
+    try expectPixel(pixels[0], 255, 0, 0, 0);
+    try expectPixel(pixels[1], 0, 255, 0, 0);
+    try std.testing.expectEqual(@as(u8, 0x01), m.rdp.tmem[0]);
+    try std.testing.expectEqual(@as(u8, 0x89), m.rdp.tmem[8]);
 }
 
 test "a half-alpha texel blends with the pixel behind it" {
