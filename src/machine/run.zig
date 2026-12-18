@@ -28,6 +28,10 @@ pub const Outcome = struct {
     width: u32,
     height: u32,
     retired: u32,
+    /// True when the CPU halted on a denied or unmapped access before the budget ended.
+    stopped: bool = false,
+    /// PC at the stop. Meaningful when `stopped` is true.
+    pc: u64 = 0,
 
     pub fn deinit(self: *Outcome, allocator: std.mem.Allocator) void {
         allocator.free(self.pixels);
@@ -133,7 +137,14 @@ pub fn watch(
         }
         machine.vi.publish(&machine.mi, &machine.cpu.cop0);
     }
-    return .{ .pixels = pixels, .width = width, .height = height, .retired = retired };
+    return .{
+        .pixels = pixels,
+        .width = width,
+        .height = height,
+        .retired = retired,
+        .stopped = machine.cpu.stopped,
+        .pc = machine.cpu.pc,
+    };
 }
 
 fn feedAudio(machine: *machine_mod.Machine, live: Host) void {
@@ -160,12 +171,25 @@ fn shedAudio(machine: *machine_mod.Machine) void {
 pub fn rectangleImage(allocator: std.mem.Allocator) ![]u8 {
     var program: [80]u32 = undefined;
     const len = emitRectangle(&program);
-    const bytes = (0x1000 + len * 4);
+    return programImage(allocator, program[0..len]);
+}
+
+/// A cartridge that loads from the permanent unknown address and stops the CPU.
+pub fn stopImage(allocator: std.mem.Allocator) ![]u8 {
+    var program: [2]u32 = .{
+        opI(0x0F, 0, 8, 0xA490), // lui t0, 0xA490 → phys 0x04900000
+        lw(9, 8, 0), // lw t1, 0(t0)
+    };
+    return programImage(allocator, &program);
+}
+
+fn programImage(allocator: std.mem.Allocator, program: []const u32) ![]u8 {
+    const bytes = 0x1000 + program.len * 4;
     const image = try allocator.alloc(u8, bytes);
     @memset(image, 0);
     std.mem.writeInt(u32, image[0..4], 0x80371240, .big);
     std.mem.writeInt(u32, image[8..12], 0x80000400, .big);
-    for (program[0..len], 0..) |word, index| {
+    for (program, 0..) |word, index| {
         std.mem.writeInt(u32, image[0x1000 + index * 4 ..][0..4], word, .big);
     }
     return image;
@@ -623,6 +647,17 @@ test "a run with no budget retires nothing" {
     const image = try rectangleImage(allocator);
     defer allocator.free(image);
     try std.testing.expectError(error.NoBudget, launch(allocator, image, 0, .ntsc, machine_mod.rdram_4mib, null, null));
+}
+
+test "an unmapped load stops the run and names the pc" {
+    const allocator = std.testing.allocator;
+    const image = try stopImage(allocator);
+    defer allocator.free(image);
+    var outcome = try launch(allocator, image, 0, .ntsc, machine_mod.rdram_4mib, 1, 100);
+    defer outcome.deinit(allocator);
+    try std.testing.expect(outcome.stopped);
+    try std.testing.expectEqual(@as(u64, 0x80000404), outcome.pc);
+    try std.testing.expect(outcome.retired < 100);
 }
 
 test "an enabled audio length does not stop the run" {

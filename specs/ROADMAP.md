@@ -5,7 +5,7 @@ Zig 0.16.0, with no C code and no emulator beside this repository.
 
 ## Where we are
 
-Waves 001 through 098 are implemented. `zig build test` passes.
+Waves 001 through 104 are implemented. `zig build test` passes.
 `ultra64 run FILE --frames 1 --out FRAME.ppm` boots a cartridge and
 writes a PPM. The RSP has the scalar instruction set and the vector
 unit. An RDP command list is a trace. Fill, copy, and one-cycle
@@ -58,8 +58,12 @@ A status block that starts with FF answers 80 00 00, and a blank
 EEPROM read returns FF. Each blank is handed to the command while
 the run is still going. Held A and D-up are button bits `0x8800`.
 A depth triangle whose top is in the low half paints the four texels.
-A window run is not cut off after two blanks.
-`.specify/feature.json` points at `specs/098-depth-tri`.
+A window run is not cut off after two blanks. A CPU stop names the PC
+on stderr and exits 1. An absent cart domain at `0x06000000`–
+`0x07FFFFFF` reads as zero. A refused RDP command does not stop the
+CPU. The OoT Europe logo probe is not a fixture. File-open guesses CIC,
+video, and 8 MiB from the cartridge. Load Tile accepts fractional corners.
+`.specify/feature.json` points at `specs/108-n-delta`.
 
 Principles are in `.specify/memory/constitution.md`. Fixtures are images
 this repository builds. `roms/` is a local drop folder and is ignored.
@@ -1266,6 +1270,139 @@ Exit test: those four texels, the second run, and the window budget.
 The earlier one-cycle triangle still matches. The test does not open
 a window.
 
+## Round 19 — an absent cart window does not stop
+
+099 through 101 have landed. OoT Europe stopped on a load from
+`0xA6000000`. The absent disk-drive window already covered
+`0x05000000`–`0x05FFFFFF`. This round names a CPU stop, widens the
+absent cart domain, and records the OoT Europe probe frame. No
+cartridge from `roms/` is a fixture.
+
+| Wave | Directory | Depends on | Delivers |
+|------|-----------|------------|----------|
+| 099 | `specs/099-stop-report` | 010 | A CPU stop names the PC on stderr, exits 1; window shows the same line. Budget exhaustion stays exit 0. |
+| 100 | `specs/100-cart-dom2` | 002, 017 | Phys `0x06000000`–`0x07FFFFFF` with no SRAM/Flash attached: read 0, write ignore. `0x04900000` stays unmapped. |
+| 101 | `specs/101-oot-probe` | 007, 100 | OoT Europe probe recipe (CIC 6105, PAL, 8 MiB). Not a fixture. After 100: 320×285 with nonzero pixels. |
+
+### 099 — Stop report
+
+When the CPU stops on a denied or unmapped access before the budget
+ends, `ultra64 run` prints `ultra64: stopped at 0x……` and exits 1. A
+window run shows that line. Exhausting the frame or instruction budget
+without a stop still exits 0.
+
+Exit test: the stop fixture prints `stopped at 0x80000404` and exits 1.
+The wave 010 rectangle still matches.
+
+### 100 — Absent cart domain
+
+Physical `0x06000000` through `0x07FFFFFF` with no SRAM or Flash
+attached reads as zero and ignores a write. The pin is "an absent cart
+domain reads as zero". SRAM and Flash at `0x08000000` still match.
+Physical `0x04900000` stays unmapped. The absent disk-drive window
+still reads as zero.
+
+Exit test: a word load from `0xA6000000` is 0 and does not stop. A
+store there leaves a sentinel unchanged. Physical `0x04900000` still
+errors.
+
+### 101 — OoT probe
+
+`roms/Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De).z64`
+is probed as CIC 6105, PAL, and 8 MiB. It is not a fixture. After wave
+100, 500 blanks with a two-billion instruction budget present a
+320 by 285 frame with 1183 nonzero pixels and exit 0. Round 20 is
+scheduled from that probe, not from a stop PC.
+
+Exit test: the probe recipe and the recorded frame size match the
+contract. `zig build test` does not open `roms/`.
+
+## Round 20 — more of the N is on the glass
+
+102 through 104 have landed. OoT Europe paints a corrupted N logo.
+A refused RDP command used to stop the CPU. Soft-refuse keeps the list
+going. The logo remasure matches the 101 baseline (1183 nonzero;
+first pixel unchanged), so logo fidelity is unchanged for Round 21.
+No cartridge from `roms/` is a fixture.
+
+| Wave | Directory | Depends on | Delivers |
+|------|-----------|------------|----------|
+| 102 | `specs/102-soft-refuse` | 013, 094 | A refused RDP command writes none of its own pixels and does not stop the CPU; the list keeps going. |
+| 103 | `specs/103-oot-logo` | 101, 102 | OoT Europe logo probe: baseline and post-102 metrics. Not a fixture. |
+| 104 | `specs/104-logo-delta` | 103 | Pin from the 103 delta, or note unchanged logo fidelity for Round 21. |
+
+### 102 — Soft refuse
+
+A refused RDP command writes none of its own pixels. The list keeps
+going. The CPU is not stopped. Full sync after a refuse still raises
+the DP bit. Short and out-of-range lists still error.
+
+Exit test: a refused command then the fill rectangle leaves the refuse
+sentinel, presents the fill pin, raises DP, and does not stop. Wave
+094 list-tail still matches.
+
+### 103 — OoT logo
+
+The same OoT Europe recipe as wave 101. The contract names the 101
+baseline (320 by 285, 1183 nonzero, first nonzero at 91,91 with channels
+206, 148, 0) and the post-102 remasure. After soft-refuse the remasure
+matches that baseline exactly. `zig build test` does not open `roms/`.
+
+### 104 — Logo delta
+
+N logo metrics are unchanged after soft-refuse. The visual pin is N/A.
+Wave 102's refuse-then-fill exit still matches. Round 21 starts from
+boot guess (File-open was still hardcoding 6102 / 4 MiB / NTSC), then
+RDP fidelity.
+
+## Round 21 — boot guess, then more of the N
+
+105 through 108 have landed. File-open used to boot every cartridge as
+CIC 6102, 4 MiB, and NTSC. Soft-refuse left the N mottled because Load
+Tile refused fractional corners and copied nothing. This round guesses
+boot from the image, then loads those tiles and remasures the logo.
+
+| Wave | Directory | Depends on | Delivers |
+|------|-----------|------------|----------|
+| 105 | `specs/105-boot-guess` | 007, 101 | Guess CIC, video, and RDRAM size from IPL3 CRC and country; File-open and unflagged run use it. |
+| 106 | `specs/106-load-tile` | 015, 102 | Load Tile with fractional corners loads using integer s/t; does not refuse solely for low bits. |
+| 107 | `specs/107-oot-n` | 103, 106 | OoT Europe N remasure after Load Tile. Not a fixture. |
+| 108 | `specs/108-n-delta` | 107 | Pin from the 107 delta, or note unchanged N metrics for Round 22. |
+
+### 105 — Boot guess
+
+IPL3 CRC-32 selects the CIC. Country `P` (and the other PAL letters)
+selects PAL. A known CIC selects 8 MiB; homebrew keeps 4 MiB. Explicit
+`--cic` / `--memory` / `--video` override the guess. File-open no
+longer hardcodes 6102 / 4 MiB / NTSC.
+
+Exit test: CRC `0x98BC2C86` maps to 6105; country `P` maps to PAL;
+unflagged OoT Europe does not stop at `0x80004014`. Wave 007 boot pins
+still match. `zig build test` does not open `roms/`.
+
+### 106 — Load Tile fractional corners
+
+Load Tile corners are s10.5. A fractional part no longer refuses the
+load. The copy uses the integer fields (`>> 2`). Soft-refuse still
+keeps the list going for other refuses. Multi-row line/stride refuses
+stay until evidence says otherwise.
+
+Exit test: a Load Tile whose corners have low bits set copies the same
+texels as the aligned command; a sentinel outside the tile stays.
+Wave 015 intensity-alpha Load Tile still matches.
+
+### 107 — OoT N
+
+The same OoT Europe recipe as wave 103 (boot-guess supplies CIC, PAL,
+8 MiB). The contract names the 103 baseline and the post-106 remasure.
+`zig build test` does not open `roms/`.
+
+### 108 — N delta
+
+If Load Tile changes the logo metrics, a fixture pins that class.
+If unchanged, ROADMAP notes N metrics unchanged and Round 22 starts
+from the next RDP edge (line/stride, then combiner / filter).
+
 ### 092 — PI wait
 
 The bytes of a successful copy are in place when the length write
@@ -1325,4 +1462,4 @@ section when the constitution currently excludes it.
 
 ## Active feature
 
-`specs/098-depth-tri`. Waves 001 through 098 are implemented.
+`specs/108-n-delta`. Waves 001 through 108 are implemented.

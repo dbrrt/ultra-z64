@@ -22,6 +22,25 @@
   <a href="#build-from-source">Build from source</a>
 </p>
 
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="assets/sm64.png" alt="Super Mario 64 title screen with PRESS START" width="400">
+<br>
+<b>Super Mario 64</b>
+<br>
+Title screen with PRESS START.
+</td>
+<td width="50%" align="center" valign="top">
+<img src="assets/mk64.png" alt="Mario Kart 64 title screen with PUSH START BUTTON" width="400">
+<br>
+<b>Mario Kart 64</b>
+<br>
+Title screen with PUSH START BUTTON.
+</td>
+</tr>
+</table>
+
 ```bash
 zig build run -- demo --frames 1 --out frame.ppm
 ```

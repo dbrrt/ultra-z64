@@ -200,16 +200,9 @@ pub const Rdp = struct {
         self.commands.clearRetainingCapacity();
         self.words.clearRetainingCapacity();
         self.end = requested;
-        // A command this rasterizer skips is still consumed. Leaving current behind makes the signal processor send the same list again, and the castle grounds never leave that frame.
-        self.commit(from, accepted, rdram, dmem, mi) catch |err| {
-            if (err != error.Refused) return err;
-            // The signal processor keeps sending while current stays put. A direct write still reports the refusal.
-            if (self.hold_dp) {
-                self.current = requested;
-                self.start_pending = false;
-            }
-            return err;
-        };
+        // A refused command paints nothing for itself and is still consumed. Leaving current behind
+        // makes the signal processor send the same list again.
+        try self.commit(from, accepted, rdram, dmem, mi);
         self.current = requested;
         self.start_pending = false;
     }
@@ -241,14 +234,7 @@ pub const Rdp = struct {
         }
         const accepted = try self.preflight(from, self.end, rdram, dmem);
         const done = self.end;
-        self.commit(from, accepted, rdram, dmem, mi) catch |err| {
-            if (err != error.Refused) return err;
-            if (self.hold_dp) {
-                self.current = done;
-                self.start_pending = false;
-            }
-            return err;
-        };
+        try self.commit(from, accepted, rdram, dmem, mi);
         self.current = done;
         self.start_pending = false;
     }
@@ -289,27 +275,9 @@ pub const Rdp = struct {
             try self.commands.append(self.allocator, .{ .op = op, .at = origin, .len = len });
             if (op == 0x26 or op == 0x27 or op == 0x28 or op == 0x29) self.pipe_busy = false else self.pipe_busy = true;
             if (op == 0x29) self.noteSync(mi);
+            // A refused command writes none of its own pixels. The list keeps going.
             apply(self, op, self.words.items[origin..][0..len], rdram) catch |err| {
                 if (err != error.Refused) return err;
-                at += len * 8;
-                while (at < to) {
-                    const later = try self.wordAt(at, rdram, dmem);
-                    const later_op: u6 = @truncate(later >> 56);
-                    const later_len = wordsOf(later_op);
-                    const later_at: u32 = @intCast(self.words.items.len);
-                    var step: u32 = 0;
-                    while (step < later_len) : (step += 1) {
-                        try self.words.append(self.allocator, try self.wordAt(at + step * 8, rdram, dmem));
-                    }
-                    try self.commands.append(self.allocator, .{ .op = later_op, .at = later_at, .len = later_len });
-                    if (later_op == 0x26 or later_op == 0x27 or later_op == 0x28 or later_op == 0x29) self.pipe_busy = false else self.pipe_busy = true;
-                    if (later_op == 0x29) self.noteSync(mi);
-                    apply(self, later_op, self.words.items[later_at..][0..later_len], rdram) catch |later_err| {
-                        if (later_err != error.Refused) return later_err;
-                    };
-                    at += later_len * 8;
-                }
-                return error.Refused;
             };
             at += len * 8;
         }
@@ -1783,7 +1751,8 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const ult = corner(word, 32);
     const lrs = corner(word, 12);
     const lrt = corner(word, 0);
-    if (((@as(u16, uls) | ult | lrs | lrt) & 3) != 0) return error.Refused;
+    // Corners are s10.5. Soft-refuse used to skip the whole load when any
+    // low bits were set, so commercial lists left texture memory empty.
     const sl: i32 = @intCast(uls >> 2);
     const tl: i32 = @intCast(ult >> 2);
     const sh: i32 = @intCast(lrs >> 2);
@@ -2319,7 +2288,7 @@ test "a copy rectangle is presented" {
     try expectPixel(exchanged[3], 255, 255, 255, 255);
 }
 
-test "a refused rectangle writes nothing and stops" {
+test "a refused rectangle writes nothing and continues" {
     var kept = try fresh();
     defer kept.deinit();
     var triangle: [9]u64 = @splat(0);
@@ -2347,32 +2316,30 @@ test "a refused rectangle writes nothing and stops" {
 
     var copied = try fresh();
     defer copied.deinit();
-    try std.testing.expectError(error.Refused, runList(&copied, 0, &.{
+    try runList(&copied, 0, &.{
         0x2F20000000000000,
         0x2D0000000001C020,
         0x3F10000700001000,
         0x37000000F800F800,
         0x3601C01C00000000,
-    }));
+    });
     try std.testing.expectEqual(@as(u8, 0), copied.rdram[0x1000]);
 
     var outside = try fresh();
     defer outside.deinit();
-    try std.testing.expectError(error.Refused, runList(&outside, 0, &.{
+    try runList(&outside, 0, &.{
         0x2F30000000000000,
         0x2D0000000001C020,
         0x3F10000700400000,
         0x37000000F800F800,
         0x3601C01C00000000,
-    }));
+    });
     try std.testing.expectEqual(@as(u8, 0), outside.rdram[0x1000]);
-    const fault = outside.write(.physical, port_base + 4, .word, 40);
-    try std.testing.expect(fault != null and fault.?.kind == .denied);
-    try std.testing.expect(outside.cpu.stopped);
+    try std.testing.expect(!outside.cpu.stopped);
 
     var wide_copy = try fresh();
     defer wide_copy.deinit();
-    try std.testing.expectError(error.Refused, runList(&wide_copy, 0, &.{
+    try runList(&wide_copy, 0, &.{
         0x2F20000000000000,
         0x2D0000000001C004,
         0x3F18000700001000,
@@ -2381,16 +2348,16 @@ test "a refused rectangle writes nothing and stops" {
         0x3300000000003000,
         0x2400C00000000000,
         0x0000000010000400,
-    }));
+    });
     try std.testing.expectEqual(@as(u8, 0), wide_copy.rdram[0x1000]);
 
     var overrun = try fresh();
     defer overrun.deinit();
-    try std.testing.expectError(error.Refused, runList(&overrun, 0, &.{
+    try runList(&overrun, 0, &.{
         0x3D10000300000800,
         0x351003FF00000000,
         0x3300000000007000,
-    }));
+    });
     try std.testing.expectEqual(@as(u8, 0), overrun.rdp.tmem[4088]);
 }
 
@@ -2439,8 +2406,9 @@ test "a one-cycle texture rectangle is presented" {
     wide.rdram[0x1000] = 0x5E;
     var stepped = one_cycle_rect;
     stepped[7] = 0x0000000030000400;
-    try std.testing.expectError(error.Refused, runList(&wide, 0, &stepped));
+    try runList(&wide, 0, &stepped);
     try std.testing.expectEqual(@as(u8, 0x5E), wide.rdram[0x1000]);
+    try std.testing.expect(!wide.cpu.stopped);
 }
 
 test "a wide perspective divide matches the full product" {
@@ -2604,8 +2572,9 @@ test "a textured triangle is presented" {
     writeTexels(&fraction);
     var fractional = textured_triangle;
     fractional[8] = 1;
-    try std.testing.expectError(error.Refused, runList(&fraction, 0, &fractional));
+    try runList(&fraction, 0, &fractional);
     try std.testing.expectEqual(@as(u8, 0), fraction.rdram[0x1000]);
+    try std.testing.expect(!fraction.cpu.stopped);
 
     var wide = try fresh();
     defer wide.deinit();
@@ -2618,8 +2587,9 @@ test "a textured triangle is presented" {
     spans[5] = 0x0041000000000000;
     spans[7] = 0x0041000000000000;
     spans[9] = 0x0000000000010000;
-    try std.testing.expectError(error.Refused, runList(&wide, 0, &spans));
+    try runList(&wide, 0, &spans);
     try std.testing.expectEqual(@as(u8, 0), wide.rdram[0x1000]);
+    try std.testing.expect(!wide.cpu.stopped);
 }
 
 test "a depth triangle with the top in the low half paints the texels" {
@@ -2897,11 +2867,12 @@ test "a constant shade covers its pixels and leaves the next one" {
 
     var sloped = shade_flat;
     sloped[13] = 1;
-    var stopped = try fresh();
-    defer stopped.deinit();
-    stopped.rdram[0x1000] = 0x5E;
-    try std.testing.expectError(error.Refused, runList(&stopped, 0, &sloped));
-    try std.testing.expectEqual(@as(u8, 0x5E), stopped.rdram[0x1000]);
+    var refused = try fresh();
+    defer refused.deinit();
+    refused.rdram[0x1000] = 0x5E;
+    try runList(&refused, 0, &sloped);
+    try std.testing.expectEqual(@as(u8, 0x5E), refused.rdram[0x1000]);
+    try std.testing.expect(!refused.cpu.stopped);
 }
 
 test "one edge interpolates red from 255 through 128 to 1" {
@@ -3007,7 +2978,7 @@ test "a four-bit index selects a 16-bit table entry" {
     std.mem.writeInt(u16, past.rdram[0x800..][0..2], 0xF800, .big);
     past.rdram[0x900] = 0;
     past.rdram[0x1000] = 0x5E;
-    try std.testing.expectError(error.Refused, runList(&past, 0, &.{
+    try runList(&past, 0, &.{
         0x3D10000000000800,
         0x3510010000000000,
         0x330000000000F000,
@@ -3020,8 +2991,9 @@ test "a four-bit index selects a 16-bit table entry" {
         0x2D0000000001C004,
         0x2400000000000000,
         0x0000000010000400,
-    }));
+    });
     try std.testing.expectEqual(@as(u8, 0x5E), past.rdram[0x1000]);
+    try std.testing.expect(!past.cpu.stopped);
 }
 
 test "a step of two texels paints every other one" {
@@ -3231,6 +3203,37 @@ test "load tile copies an intensity-alpha byte" {
     try std.testing.expectEqual(@as(u8, 0xF0), m.rdp.tmem[0]);
 }
 
+test "a fractional load tile copies the same texels" {
+    const block = [_]u16{ 0xF800, 0x07C0, 0x003E, 0xFFFF };
+    var aligned = try fresh();
+    defer aligned.deinit();
+    for (block, 0..) |texel, index| {
+        const row_at: usize = if (index < 2) 0 else 1;
+        const col: usize = index % 2;
+        std.mem.writeInt(u16, aligned.rdram[0x800 + row_at * 4 + col * 2 ..][0..2], texel, .big);
+    }
+    @memset(aligned.rdp.tmem[0..16], 0x5E);
+    try runList(&aligned, 0, &.{
+        0x3D10000100000800,
+        0x3510020000000000,
+        0x3400000000004004,
+    });
+
+    var fraction = try fresh();
+    defer fraction.deinit();
+    @memcpy(fraction.rdram[0x800..0x808], aligned.rdram[0x800..0x808]);
+    @memset(fraction.rdp.tmem[0..16], 0x5E);
+    try runList(&fraction, 0, &.{
+        0x3D10000100000800,
+        0x3510020000000000,
+        // Same 2 by 2 tile with s10.5 low bits set on every corner.
+        0x3400010010014015,
+    });
+    try std.testing.expectEqualSlices(u8, aligned.rdp.tmem[0..8], fraction.rdp.tmem[0..8]);
+    try std.testing.expectEqual(@as(u8, 0x5E), fraction.rdp.tmem[8]);
+    try std.testing.expect(!fraction.cpu.stopped);
+}
+
 fn shadeDepth(depth: u64) [17]u64 {
     var list: [17]u64 = @splat(0);
     list[0] = 0x2F00000000000030;
@@ -3330,11 +3333,11 @@ test "load block copies four intensity bytes and refuses a load that does not fi
     var tight = try fresh();
     defer tight.deinit();
     @memcpy(tight.rdram[0x800..0x809], &[_]u8{ 9, 9, 9, 9, 9, 9, 9, 9, 9 });
-    try std.testing.expectError(error.Refused, runList(&tight, 0, &.{
+    try runList(&tight, 0, &.{
         0x3D88000000000800,
         0x358801FF00000000,
         0x3300000000008000,
-    }));
+    });
     try std.testing.expectEqual(@as(u8, 0), tight.rdp.tmem[4088]);
 }
 
@@ -3799,19 +3802,46 @@ test "a 32-bit texel replaces the pixel" {
     try expectPixel(row[0], 0x11, 0x22, 0x33, 0x44);
 }
 
-test "a yuv tile writes nothing and stops" {
+test "a yuv tile writes nothing and continues" {
     var m = try fresh();
     defer m.deinit();
     m.rdram[0x1000] = 0x5E;
-    try std.testing.expectError(error.Refused, runList(&m, 0, &.{
+    try runList(&m, 0, &.{
         0x2F00000000000000,
         0x2D0000000001C004,
         0x3F18000700001000,
         0x3530000000000000,
         0x2400000000000000,
         0x0000000010000400,
-    }));
+    });
     try std.testing.expectEqual(@as(u8, 0x5E), m.rdram[0x1000]);
+    try std.testing.expect(!m.cpu.stopped);
+}
+
+test "a refused command then the fill rectangle keeps going" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdram[0x1080] = 0x5E;
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C004,
+        0x3F18000700001000,
+        0x3530000000000000,
+        0x2400000000000000,
+        0x0000000010000400,
+        0x2F30000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        0x37000000F800F800,
+        0x3601C01C00000000,
+        0x2900000000000000,
+    });
+    try std.testing.expectEqual(@as(u8, 0x5E), m.rdram[0x1080]);
+    var pixels: [64]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 8, false, &pixels);
+    for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
+    try std.testing.expect(m.mi.pending & mi_mod.Mi.dp_bit != 0);
+    try std.testing.expect(!m.cpu.stopped);
 }
 
 test "a finished command before a partial rectangle still runs" {

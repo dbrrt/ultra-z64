@@ -8,6 +8,43 @@ pub const Video = enum { pal, ntsc, mpal };
 
 pub const Error = error{ ShortImage, UnknownIdentity };
 
+/// CIC, video, and RDRAM size taken from the cartridge header and IPL3 CRC.
+pub const Guess = struct {
+    identity: u32,
+    video: Video,
+    memory: u32,
+};
+
+/// A known IPL3 selects that CIC and 8 MiB. An unknown IPL3 stays homebrew on 4 MiB.
+/// Country `P` and the other PAL letters select PAL; everything else is NTSC.
+pub fn guess(image: []const u8) Guess {
+    if (image.len < 0x1000) {
+        return .{ .identity = 0, .video = .ntsc, .memory = machine_mod.rdram_4mib };
+    }
+    const identity = identityFromCrc(std.hash.Crc32.hash(image[0x40..0x1000]));
+    const video = videoFromCountry(image[0x3E]);
+    const memory: u32 = if (identity == 0) machine_mod.rdram_4mib else machine_mod.rdram_8mib;
+    return .{ .identity = identity, .video = video, .memory = memory };
+}
+
+fn identityFromCrc(crc: u32) u32 {
+    return switch (crc) {
+        0x6170A4A1 => 6101,
+        0x90BB6CB5 => 6102,
+        0x0B050EE0 => 6103,
+        0x98BC2C86 => 6105,
+        0xACC8580A => 6106,
+        else => 0,
+    };
+}
+
+fn videoFromCountry(country: u8) Video {
+    return switch (country) {
+        'P', 'U', 'D', 'F', 'I', 'S', 'H', 'X', 'Y', 'W' => .pal,
+        else => .ntsc,
+    };
+}
+
 pub fn boot(m: *Machine, image: []const u8, identity: u32, video: Video) Error!void {
     if (image.len < 0x1000) return error.ShortImage;
     const kind = try kindOf(identity);
@@ -131,6 +168,24 @@ test "homebrew boot copies the game and writes the boot registers" {
     try std.testing.expectEqual(@as(u64, 0), m.cpu.cop0.count);
     try std.testing.expectEqual(@as(u64, 0), m.cpu.cop0.compare);
     try std.testing.expectEqual(@as(u64, 0), m.cpu.cop0.cause);
+}
+
+test "guess reads the IPL3 CRC and the country byte" {
+    var image: [0x1000]u8 = @splat(0);
+    image[0x3E] = 'P';
+    const blank = guess(&image);
+    try std.testing.expectEqual(@as(u32, 0), blank.identity);
+    try std.testing.expect(blank.video == .pal);
+    try std.testing.expectEqual(@as(u32, machine_mod.rdram_4mib), blank.memory);
+
+    try std.testing.expectEqual(@as(u32, 6101), identityFromCrc(0x6170A4A1));
+    try std.testing.expectEqual(@as(u32, 6102), identityFromCrc(0x90BB6CB5));
+    try std.testing.expectEqual(@as(u32, 6103), identityFromCrc(0x0B050EE0));
+    try std.testing.expectEqual(@as(u32, 6105), identityFromCrc(0x98BC2C86));
+    try std.testing.expectEqual(@as(u32, 6106), identityFromCrc(0xACC8580A));
+    try std.testing.expectEqual(@as(u32, 0), identityFromCrc(0xDEADBEEF));
+    try std.testing.expect(videoFromCountry('E') == .ntsc);
+    try std.testing.expect(videoFromCountry('P') == .pal);
 }
 
 test "6103 subtracts 0x100000 and a bad identity writes nothing" {

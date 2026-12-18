@@ -143,8 +143,8 @@ pub const Machine = struct {
             const value = self.si.readReg(physical - 0x04800000) orelse return .{ .fault = .{ .kind = .unmapped, .address = physical } };
             return .{ .value = value };
         }
-        // No disk drive is attached. Mario Kart reads 0xA5000508 and continues when the word is zero.
-        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x06000000) return .{ .value = 0 };
+        // No disk drive or cart-domain device is attached. Mario Kart reads 0xA5000508; OoT probes 0xA6000000.
+        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x08000000) return .{ .value = 0 };
         if (physical >= 0x1FC00000 and physical < 0x1FC007C0) return .{ .value = 0 };
         if (physical >= 0x1FC007C0 and @as(u64, physical) + width.bytes() <= 0x1FC00800) {
             const at = physical - 0x1FC007C0;
@@ -246,7 +246,7 @@ pub const Machine = struct {
             self.noteFinish();
             return .ok;
         }
-        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x06000000) return .ok;
+        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x08000000) return .ok;
         if (physical >= 0x1FC00000 and physical < 0x1FC007C0) return .{ .fault = .{ .kind = .read_only, .address = physical } };
         if (physical >= 0x1FC007C0 and physical + 4 <= 0x1FC00800) {
             const at = physical - 0x1FC007C0;
@@ -413,6 +413,25 @@ test "an absent disk drive reads as zero" {
         .fault => return error.UnexpectedFault,
     }
     try std.testing.expect(machine.write(.virtual, 0xA5000508, .word, 0xFF) == null);
+    switch (machine.read(.physical, bus.unmapped_pin, .word)) {
+        .fault => |fault| try std.testing.expectEqual(bus.Fault.Kind.unmapped, fault.kind),
+        .value => return error.UnexpectedValue,
+    }
+}
+
+test "an absent cart domain reads as zero" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+    machine.rdram[0] = 0x5E;
+    switch (machine.read(.virtual, 0xA6000000, .word)) {
+        .value => |value| try std.testing.expectEqual(@as(u64, 0), value),
+        .fault => return error.UnexpectedFault,
+    }
+    try std.testing.expect(machine.write(.virtual, 0xA6000000, .word, 0xFF) == null);
+    try std.testing.expectEqual(@as(u8, 0x5E), machine.rdram[0]);
+    try std.testing.expect(!machine.cpu.stopped);
     switch (machine.read(.physical, bus.unmapped_pin, .word)) {
         .fault => |fault| try std.testing.expectEqual(bus.Fault.Kind.unmapped, fault.kind),
         .value => return error.UnexpectedValue,

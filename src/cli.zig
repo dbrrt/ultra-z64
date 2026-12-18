@@ -80,9 +80,9 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stde
     var instructions: ?u32 = null;
     var out_path: ?[]const u8 = null;
     var show_window = false;
-    var identity: u32 = 0;
-    var memory: u32 = ultra64.machine.rdram_4mib;
-    var video: ultra64.boot.Video = .ntsc;
+    var identity: ?u32 = null;
+    var memory: ?u32 = null;
+    var video: ?ultra64.boot.Video = null;
     var index: usize = 3;
     while (index < args.len) : (index += 1) {
         const flag = args[index];
@@ -131,7 +131,7 @@ fn windowCommand(io: std.Io, gpa: std.mem.Allocator, stderr: *std.Io.Writer) u8 
             const path = std.heap.page_allocator.dupe(u8, picked) catch return errorLine(stderr, "error");
             defer std.heap.page_allocator.free(path);
             const budget = runBudget(true, null, null);
-            return play(io, gpa, path, 6102, ultra64.machine.rdram_4mib, .ntsc, budget.frames, budget.instructions, null, true, stderr);
+            return play(io, gpa, path, null, null, null, budget.frames, budget.instructions, null, true, stderr);
         }
     }
 }
@@ -140,9 +140,9 @@ fn play(
     io: std.Io,
     gpa: std.mem.Allocator,
     rom: []const u8,
-    identity: u32,
-    memory: u32,
-    video: ultra64.boot.Video,
+    identity: ?u32,
+    memory: ?u32,
+    video: ?ultra64.boot.Video,
     frames: ?u32,
     instructions: ?u32,
     out_path: ?[]const u8,
@@ -175,14 +175,18 @@ fn play(
             return errorLine(stderr, "rejected image");
         };
         defer image.deinit(gpa);
+        const guessed = ultra64.boot.guess(image.bytes);
+        const cic = identity orelse guessed.identity;
+        const rdram = memory orelse guessed.memory;
+        const standard = video orelse guessed.video;
         var gate = Live{};
         defer if (gate.next_rom) |picked| std.heap.page_allocator.free(picked);
         var frame = if (show_window)
-            ultra64.run.watch(gpa, image.bytes, identity, video, memory, frames, instructions, gate.host()) catch {
+            ultra64.run.watch(gpa, image.bytes, cic, standard, rdram, frames, instructions, gate.host()) catch {
                 return errorLine(stderr, "run failed");
             }
         else
-            ultra64.run.launch(gpa, image.bytes, identity, video, memory, frames, instructions) catch {
+            ultra64.run.launch(gpa, image.bytes, cic, standard, rdram, frames, instructions) catch {
                 return errorLine(stderr, "run failed");
             };
         defer frame.deinit(gpa);
@@ -193,6 +197,13 @@ fn play(
             rom_buf = copy;
             @import("audio/speaker.zig").reset();
             continue;
+        }
+        if (frame.stopped) {
+            var msg_buf: [32]u8 = undefined;
+            const msg = std.fmt.bufPrint(msg_buf[0 .. msg_buf.len - 1], "stopped at 0x{x:0>8}", .{@as(u32, @truncate(frame.pc))}) catch unreachable;
+            msg_buf[msg.len] = 0;
+            if (show_window) window.inform("ultra64", msg_buf[0..msg.len :0].ptr);
+            return errorLine(stderr, msg);
         }
         return emitFrame(io, gpa, frame, out_path, false, stderr);
     }
@@ -373,6 +384,29 @@ test "demo writes the rectangle" {
     try std.testing.expect(std.mem.startsWith(u8, ppm, "P6\n8 8\n255\n"));
     try std.testing.expectEqual(@as(u8, 255), ppm[ppm.len - 192]);
     try std.testing.expectEqual(@as(u8, 0), ppm[ppm.len - 191]);
+}
+
+test "a stopped run prints the pc and exits 1" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const image = try ultra64.run.stopImage(allocator);
+    defer allocator.free(image);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "stop.z64", .data = image });
+    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const cart = try std.fmt.allocPrint(allocator, "{s}/stop.z64", .{path_buf[0..path_len]});
+    defer allocator.free(cart);
+    const out = try std.fmt.allocPrint(allocator, "{s}/frame.ppm", .{path_buf[0..path_len]});
+    defer allocator.free(out);
+    const result = try std.process.run(allocator, io, .{
+        .argv = &.{ exePath(), "run", cart, "--cic", "homebrew", "--frames", "1", "--instructions", "100", "--out", out },
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expect(result.term == .exited and result.term.exited == 1);
+    try std.testing.expectEqualStrings("ultra64: stopped at 0x80000404\n", result.stderr);
 }
 
 test "the window shows the rectangle pixels and does not open an empty frame" {
