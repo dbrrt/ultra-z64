@@ -1,7 +1,10 @@
-//! Play cartridge audio on macOS. The library does not link this.
+//! Play cartridge audio on macOS and Linux. The library does not link this.
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+/// macOS plays through AudioToolbox. Linux plays through ALSA.
+const hosted = builtin.os.tag == .macos or builtin.os.tag == .linux;
 
 const ring_len = 128 * 1024;
 const buffer_bytes: u32 = 4096;
@@ -65,14 +68,14 @@ fn unlock() void {
 }
 
 pub fn mode() Mode {
-    if (builtin.os.tag != .macos) return .off;
+    if (!hosted) return .off;
     lock();
     defer unlock();
     return state.mode;
 }
 
 pub fn setMode(next: Mode) void {
-    if (builtin.os.tag != .macos) return;
+    if (!hosted) return;
     lock();
     defer unlock();
     state.mode = next;
@@ -80,7 +83,7 @@ pub fn setMode(next: Mode) void {
 }
 
 pub fn reset() void {
-    if (builtin.os.tag != .macos) return;
+    if (!hosted) return;
     lock();
     defer unlock();
     state.used = 0;
@@ -88,7 +91,7 @@ pub fn reset() void {
 
 /// `samples` are big-endian 16-bit stereo. `period` is the AI sample period.
 pub fn submit(samples: []const u8, period: u32) void {
-    if (builtin.os.tag != .macos or samples.len < 4) return;
+    if (!hosted or samples.len < 4) return;
     lock();
     const playing = state.mode != .off;
     unlock();
@@ -114,6 +117,7 @@ fn rateOf(period: u32) u32 {
 }
 
 fn ensure(rate: u32) void {
+    if (builtin.os.tag == .linux) return @import("speaker_alsa.zig").ensure(rate, take);
     if (state.queue != null and state.rate == rate) return;
     if (state.queue) |queue| {
         _ = AudioQueueStop(queue, 1);
@@ -153,7 +157,13 @@ fn ensure(rate: u32) void {
 fn fill(_: ?*anyopaque, queue: ?*anyopaque, buffer: *Buffer) callconv(.c) void {
     const live = queue orelse return;
     const cap: usize = @min(buffer.capacity, buffer_bytes);
-    const dst = buffer.data[0..cap];
+    take(buffer.data[0..cap]);
+    buffer.size = @intCast(cap);
+    _ = AudioQueueEnqueueBuffer(live, buffer, 0, null);
+}
+
+/// Move queued samples into `dst`, folded for the chosen mode. A short ring leaves silence at the end.
+fn take(dst: []u8) void {
     lock();
     const playing = state.mode;
     const n = if (playing != .off) @min(state.used, dst.len) else 0;
@@ -166,8 +176,6 @@ fn fill(_: ?*anyopaque, queue: ?*anyopaque, buffer: *Buffer) callconv(.c) void {
     unlock();
     if (n < dst.len) @memset(dst[n..], 0);
     if (n >= 4) mix(dst[0..n], playing);
-    buffer.size = @intCast(dst.len);
-    _ = AudioQueueEnqueueBuffer(live, buffer, 0, null);
 }
 
 fn push(bytes: []const u8) void {

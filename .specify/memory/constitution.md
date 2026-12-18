@@ -1,10 +1,10 @@
 <!--
 Sync Impact Report
-- Version change: 1.0.0 → 1.1.0
+- Version change: 1.1.0 → 1.2.0
 - Modified principles: none
 - Added sections: none
 - Removed sections: none
-- Product rule expanded: the command on macOS may link AppKit to show a presented frame. The library still links no window framework.
+- Product rule expanded: the command on Linux may link libc and load GTK 4 and ALSA at run time to show a presented frame. The library still links no window framework.
 - Follow-up TODOs: none
 -->
 
@@ -81,9 +81,14 @@ Those are the only two sizes.
 
 The library MUST NOT link a window framework or a GPU framework. The
 command, on macOS, MAY link AppKit and show a window of a frame the
-library has already presented. On any other system the command reports
-that it cannot open a window. The window displays that frame. It is not
-a GPU rasterizer. The RSP, the RDP, cartridge save, and audio are named in
+library has already presented. The command, on Linux, MAY link libc and
+load GTK 4 and ALSA at run time to show the same window. It links
+neither of them at build time, and it reports that it cannot open a
+window when GTK 4 or a display is missing. The Linux window MAY hold a
+shown frame for its share of a second. The library still does not read
+the wall clock. On any other system the command reports that it cannot
+open a window. The window displays that frame. It is not a GPU
+rasterizer. The RSP, the RDP, cartridge save, and audio are named in
 `specs/ROADMAP.md` and are specified only when their wave starts.
 
 These wait for their own specification: a dynamic translator, high-level
@@ -119,7 +124,8 @@ A change is acceptable only when all of the following hold:
 Reviewers reject a change that treats a reserved encoding as a different
 opcode, reads the wall clock, returns zero for an unmapped address,
 checks in boot firmware or a commercial cartridge, or links C. The
-command's AppKit link, named in the Product section, is the exception.
+command's AppKit link on macOS and its libc link on Linux, both named in
+the Product section, are the exceptions.
 
 ## Governance
 
@@ -141,4 +147,4 @@ Ratification and amendment dates use ISO `YYYY-MM-DD`. Compliance is
 reviewed on every change to instruction execution, the address map, boot,
 or the test gate.
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-14 | **Last Amended**: 2026-12-14
+**Version**: 1.2.0 | **Ratified**: 2026-12-14 | **Last Amended**: 2026-12-18

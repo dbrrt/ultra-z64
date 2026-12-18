@@ -1,12 +1,18 @@
 const std = @import("std");
 
 fn linkWindow(mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
-    if (target.result.os.tag != .macos) return;
-    mod.link_libc = true;
-    mod.linkFramework("AppKit", .{});
-    mod.linkFramework("CoreFoundation", .{});
-    mod.linkFramework("CoreGraphics", .{});
-    mod.linkFramework("AudioToolbox", .{});
+    switch (target.result.os.tag) {
+        .macos => {
+            mod.link_libc = true;
+            mod.linkFramework("AppKit", .{});
+            mod.linkFramework("CoreFoundation", .{});
+            mod.linkFramework("CoreGraphics", .{});
+            mod.linkFramework("AudioToolbox", .{});
+        },
+        // The command loads GTK 4 and ALSA at run time. libc is the loader, and nothing else is linked.
+        .linux => mod.link_libc = true,
+        else => {},
+    }
 }
 
 pub fn build(b: *std.Build) void {

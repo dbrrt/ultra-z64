@@ -66,7 +66,7 @@ A checkout can use `.ultra64 = .{ .path = "../zig-ultra64" }` instead of a fetch
 ## Features
 
 - The `ultra64` module borrows the cartridge bytes you pass in.
-- The `ultra64` command boots that image, writes a PPM, or opens a window on macOS.
+- The `ultra64` command boots that image, writes a PPM, or opens a window on macOS and Linux.
 - `zig build wasm` builds the browser player.
 
 ## Quick start
@@ -79,11 +79,11 @@ just dev
 
 ## Usage
 
-`header` prints the cartridge header. `demo` shows the built-in rectangle. `run` boots a file. On macOS, `--window` shows the frame and plays audio; Escape opens the menu.
+`header` prints the cartridge header. `demo` shows the built-in rectangle. `run` boots a file. On macOS and Linux, `--window` shows the frame and plays audio; Escape opens the menu.
 
 | Name | What it does |
 | --- | --- |
-| `--window` | Open the frame on macOS |
+| `--window` | Open the frame in a window |
 | `--frames N` | Stop after N blanks |
 | `--instructions N` | Stop after N retired instructions |
 | `--out PATH` | Write the last frame as a PPM |
@@ -92,6 +92,8 @@ just dev
 | `--video ntsc\|pal\|mpal` | Video standard |
 
 Arrows are the pad, WASD is the stick, X is A, C is B, Z is Z, Return is Start, Q is L, and E is R.
+
+On Linux the window is GTK 4 and the audio is ALSA. The command loads both when a window opens, so the build needs no development packages. Without GTK 4 or a display, the command reports `cannot open a window`.
 
 ## Build from source
 

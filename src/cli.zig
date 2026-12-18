@@ -124,9 +124,10 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stde
 }
 
 fn windowCommand(io: std.Io, gpa: std.mem.Allocator, stderr: *std.Io.Writer) u8 {
-    if (builtin.os.tag != .macos) return errorLine(stderr, window.unsupported_line);
+    var opened = false;
     while (true) {
-        if (!window.idle()) return 0;
+        if (!window.idle()) return if (opened) 0 else errorLine(stderr, window.unsupported_line);
+        opened = true;
         if (window.takeRom()) |picked| {
             const path = std.heap.page_allocator.dupe(u8, picked) catch return errorLine(stderr, "error");
             defer std.heap.page_allocator.free(path);
@@ -179,6 +180,7 @@ fn play(
         const cic = identity orelse guessed.identity;
         const rdram = memory orelse guessed.memory;
         const standard = video orelse guessed.video;
+        if (show_window) window.setRate(if (standard == .pal) 50 else 60);
         var gate = Live{};
         defer if (gate.next_rom) |picked| std.heap.page_allocator.free(picked);
         var frame = if (show_window)
@@ -433,8 +435,10 @@ test "the window shows the rectangle pixels and does not open an empty frame" {
     try std.testing.expectEqual(@as(u8, 255), green.g);
     try std.testing.expectError(error.Empty, window.open(view, 0, 0));
     try std.testing.expectEqualStrings("cannot open a window", window.unsupported_line);
-    if (@import("builtin").os.tag != .macos) {
-        try std.testing.expectError(error.Unsupported, window.open(view, frame.width, frame.height));
+    // macOS and Linux would open the window here and wait for it to close.
+    switch (builtin.os.tag) {
+        .macos, .linux => {},
+        else => try std.testing.expectError(error.Unsupported, window.open(view, frame.width, frame.height)),
     }
 }
 

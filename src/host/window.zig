@@ -1,8 +1,16 @@
 //! Show a presented frame. The library does not import this module.
 //! The window is larger than the framebuffer. A saved frame blends each output pixel. The live window gives the framebuffer to the view, and the view scales it.
+//! macOS shows the frame with AppKit. Linux shows it with GTK 4.
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+const hosted = builtin.os.tag == .macos or builtin.os.tag == .linux;
+const backend = switch (builtin.os.tag) {
+    .macos => @import("window_mac.zig"),
+    .linux => @import("window_gtk.zig"),
+    else => struct {},
+};
 
 pub const Pixel = struct { r: u8, g: u8, b: u8, a: u8 };
 
@@ -73,64 +81,128 @@ fn axis(positive: bool, negative: bool) i8 {
 
 /// Path chosen from File → Open ROM. Valid until the next choice.
 pub fn takeRom() ?[]const u8 {
-    if (builtin.os.tag != .macos) return null;
-    return @import("window_mac.zig").takeRom();
+    if (!hosted) return null;
+    return backend.takeRom();
 }
 
 pub fn inform(title: [*:0]const u8, body: [*:0]const u8) void {
-    if (builtin.os.tag != .macos) return;
-    @import("window_mac.zig").inform(title, body);
+    if (!hosted) return;
+    backend.inform(title, body);
+}
+
+/// Frames a second the cartridge presents. The Linux window holds each frame that long. The macOS window does not hold a frame.
+pub fn setRate(hz: u32) void {
+    if (builtin.os.tag != .linux) return;
+    backend.setRate(hz);
 }
 
 /// Keep an empty window up until the caller loads a cartridge. False means it was closed.
 pub fn idle() bool {
-    if (builtin.os.tag != .macos) return false;
-    const mac = @import("window_mac.zig");
-    if (!mac.alive()) {
+    if (!hosted) return false;
+    if (!backend.alive()) {
         var blank: [320 * 240]Pixel = undefined;
         @memset(&blank, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
         return showLive(&blank, 320, 240);
     }
-    return mac.pumpFor(0.05);
+    return backend.pumpFor(0.05);
 }
 
 /// Show one frame and pump the window. False means the window is gone or this system has none.
 pub fn showLive(pixels: []const Pixel, width: u32, height: u32) bool {
     if (width == 0 or height == 0 or pixels.len < width * height) return true;
-    if (builtin.os.tag != .macos) return false;
+    if (!hosted) return false;
     const size = shownSize(width, height);
-    const mac = @import("window_mac.zig");
-    mac.paint(std.mem.sliceAsBytes(pixels), width, height, size.width, size.height) catch return false;
-    return mac.pump();
+    backend.paint(std.mem.sliceAsBytes(pixels), width, height, size.width, size.height) catch return false;
+    return backend.pump();
 }
 
+/// Which key holds each control. A code names a place on the keyboard, so the layout does not move the pad.
+const Codes = struct {
+    a: u16,
+    b: u16,
+    z: u16,
+    start: u16,
+    up: u16,
+    down: u16,
+    left: u16,
+    right: u16,
+    l: u16,
+    r: u16,
+    stick_up: u16,
+    stick_down: u16,
+    stick_left: u16,
+    stick_right: u16,
+};
+
+/// macOS virtual key codes.
+const mac_codes = Codes{
+    .a = 7,
+    .b = 8,
+    .z = 6,
+    .start = 36,
+    .left = 123,
+    .right = 124,
+    .down = 125,
+    .up = 126,
+    .l = 12,
+    .r = 14,
+    .stick_left = 0,
+    .stick_down = 1,
+    .stick_right = 2,
+    .stick_up = 13,
+};
+
+/// X11 and Wayland report the evdev code plus 8.
+const linux_codes = Codes{
+    .a = 53,
+    .b = 54,
+    .z = 52,
+    .start = 36,
+    .left = 113,
+    .right = 114,
+    .down = 116,
+    .up = 111,
+    .l = 24,
+    .r = 26,
+    .stick_left = 38,
+    .stick_down = 39,
+    .stick_right = 40,
+    .stick_up = 25,
+};
+
 pub fn livePad() Pad {
-    if (builtin.os.tag != .macos) return .{};
-    const mac = @import("window_mac.zig");
+    if (!hosted) return .{};
+    const codes = if (builtin.os.tag == .macos) mac_codes else linux_codes;
     return padFromKeys(.{
-        .a = mac.keyDown(7),
-        .b = mac.keyDown(8),
-        .z = mac.keyDown(6),
-        .start = mac.keyDown(36),
-        .left = mac.keyDown(123),
-        .right = mac.keyDown(124),
-        .down = mac.keyDown(125),
-        .up = mac.keyDown(126),
-        .l = mac.keyDown(12),
-        .r = mac.keyDown(14),
-        .stick_left = mac.keyDown(0),
-        .stick_down = mac.keyDown(1),
-        .stick_right = mac.keyDown(2),
-        .stick_up = mac.keyDown(13),
+        .a = backend.keyDown(codes.a),
+        .b = backend.keyDown(codes.b),
+        .z = backend.keyDown(codes.z),
+        .start = backend.keyDown(codes.start),
+        .left = backend.keyDown(codes.left),
+        .right = backend.keyDown(codes.right),
+        .down = backend.keyDown(codes.down),
+        .up = backend.keyDown(codes.up),
+        .l = backend.keyDown(codes.l),
+        .r = backend.keyDown(codes.r),
+        .stick_left = backend.keyDown(codes.stick_left),
+        .stick_down = backend.keyDown(codes.stick_down),
+        .stick_right = backend.keyDown(codes.stick_right),
+        .stick_up = backend.keyDown(codes.stick_up),
     });
 }
 
 pub fn open(pixels: []const Pixel, width: u32, height: u32) OpenError!void {
     if (width == 0 or height == 0 or pixels.len < width * height) return error.Empty;
-    if (builtin.os.tag != .macos) return error.Unsupported;
-    const bmp = bitmap(pixels, width, height) orelse return error.Failed;
     const size = shownSize(width, height);
-    return @import("window_mac.zig").show(bmp, size.width, size.height);
+    switch (builtin.os.tag) {
+        .macos => {
+            const bmp = bitmap(pixels, width, height) orelse return error.Failed;
+            return backend.show(bmp, size.width, size.height);
+        },
+        // GTK blends the frame when it scales it, so the frame goes in as it is.
+        .linux => return backend.show(std.mem.sliceAsBytes(pixels), width, height, size.width, size.height),
+        else => return error.Unsupported,
+    }
 }
 
 const Place = struct { i: u32, f: u32, j: u32 };
