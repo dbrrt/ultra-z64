@@ -89,8 +89,13 @@ pub const Machine = struct {
                 writeInt(self.rdram[offset..][0..width.bytes()], value);
                 return null;
             },
-            .cart => return .{ .kind = .read_only, .address = physical },
-            .fault => |fault| return fault,
+            // CPU stores into the cartridge window leave ROM alone and do not stop the run.
+            // PI DMA into ROM is refused separately (wave 057).
+            .cart => return null,
+            .fault => |fault| {
+                if (physical >= bus.cart_base and physical < 0x1FC00000) return null;
+                return fault;
+            },
         }
     }
 
@@ -144,7 +149,8 @@ pub const Machine = struct {
             return .{ .value = value };
         }
         // No disk drive or cart-domain device is attached. Mario Kart reads 0xA5000508; OoT probes 0xA6000000.
-        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x08000000) return .{ .value = 0 };
+        // Through 0x08020000 covers an absent SRAM/Flash window (and Flash command word).
+        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x08020000) return .{ .value = 0 };
         if (physical >= 0x1FC00000 and physical < 0x1FC007C0) return .{ .value = 0 };
         if (physical >= 0x1FC007C0 and @as(u64, physical) + width.bytes() <= 0x1FC00800) {
             const at = physical - 0x1FC007C0;
@@ -159,6 +165,8 @@ pub const Machine = struct {
             .ok => return .ok,
             .unmapped => return .{ .fault = .{ .kind = .unmapped, .address = physical } },
         }
+        // Absent disk / SRAM / Flash: open bus through the Flash command word.
+        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x08020000) return .ok;
         if (width == .word and physical >= rdp_mod.port_base and physical < rdp_mod.port_end) {
             self.rdp.writeReg((physical - rdp_mod.port_base) & 0x1F, @truncate(value), self.rdram, &self.rsp.dmem, &self.mi) catch {
                 self.cpu.stopped = true;
@@ -246,7 +254,6 @@ pub const Machine = struct {
             self.noteFinish();
             return .ok;
         }
-        if (physical >= 0x05000000 and @as(u64, physical) + width.bytes() <= 0x08000000) return .ok;
         if (physical >= 0x1FC00000 and physical < 0x1FC007C0) return .{ .fault = .{ .kind = .read_only, .address = physical } };
         if (physical >= 0x1FC007C0 and physical + 4 <= 0x1FC00800) {
             const at = physical - 0x1FC007C0;
@@ -379,7 +386,7 @@ test "8 MiB accepts the byte 4 MiB rejects" {
     }
 }
 
-test "the cartridge window is readable from kseg1 and rejects stores" {
+test "the cartridge window is readable from kseg1 and ignores stores" {
     const allocator = std.testing.allocator;
     const cart = fixture();
     var machine = try Machine.init(allocator, &cart, rdram_4mib);
@@ -394,13 +401,14 @@ test "the cartridge window is readable from kseg1 and rejects stores" {
         .fault => return error.UnexpectedFault,
     }
 
-    const fault = machine.write(.physical, bus.cart_base, .word, 0);
-    try std.testing.expect(fault != null and fault.?.kind == .read_only);
+    try std.testing.expect(machine.write(.physical, bus.cart_base, .word, 0) == null);
     switch (machine.read(.physical, bus.cart_base, .word)) {
         .value => |value| try std.testing.expectEqual(@as(u64, 0x80371240), value),
         .fault => return error.UnexpectedFault,
     }
     try std.testing.expectEqual(@as(u8, 0x80), cart[0]);
+    // Past the image, still inside the cart window: ignore, do not fault.
+    try std.testing.expect(machine.write(.physical, bus.cart_base + @as(u32, @intCast(cart.len)) + 0x10, .word, 0xA5) == null);
 }
 
 test "an absent disk drive reads as zero" {
@@ -583,16 +591,16 @@ test "one byte of each save kind reads back and an unknown kind changes nothing"
     const cart = fixture();
     var machine = try Machine.init(allocator, &cart, rdram_4mib);
     defer machine.deinit();
-    const missed = machine.write(.physical, save_mod.sram_base, .byte, 0xA5);
-    try std.testing.expect(missed != null and missed.?.kind == .unmapped);
+    // Absent save: SRAM/Flash window is open bus (ignore), same as 0x05000000–0x07FFFFFF.
+    try std.testing.expect(machine.write(.physical, save_mod.sram_base, .byte, 0xA5) == null);
+    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xE1000000) == null);
 
     var junk: [4]u8 = @splat(0x11);
     try std.testing.expectError(error.UnknownKind, machine.attachSave(4, &junk));
     try std.testing.expectEqual(@as(u8, 0x11), junk[0]);
     try std.testing.expectError(error.BadLength, machine.attachSave(2, &junk));
     try std.testing.expectEqual(@as(u8, 0x11), junk[0]);
-    const still = machine.write(.physical, save_mod.sram_base, .byte, 0xA5);
-    try std.testing.expect(still != null and still.?.kind == .unmapped);
+    try std.testing.expect(machine.write(.physical, save_mod.sram_base, .byte, 0xA5) == null);
 
     var eeprom: [save_mod.eeprom_len]u8 = @splat(0x11);
     try machine.attachSave(1, &eeprom);

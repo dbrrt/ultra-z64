@@ -1896,7 +1896,7 @@ test "a link store succeeds only while the record is intact" {
     try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11 }, m.rdram[0x2000..0x2008]);
 }
 
-test "a read-only cartridge store stops and writes nothing" {
+test "a cartridge store leaves ROM alone and keeps running" {
     const allocator = std.testing.allocator;
     const cart = [_]u8{ 0x80, 0x37, 0x12, 0x40 };
     var m = try Machine.init(allocator, &cart, machine_mod.rdram_4mib);
@@ -1905,7 +1905,7 @@ test "a read-only cartridge store stops and writes nothing" {
     m.cpu.r[2] = 0;
     m.cpu.link = 0x20;
     runProgram(&m, &.{encI(0x2B, 1, 2, 0)}, 1);
-    try std.testing.expect(m.cpu.stopped);
+    try std.testing.expect(!m.cpu.stopped);
     try std.testing.expectEqual(@as(u8, 0x80), cart[0]);
     try std.testing.expectEqual(@as(?u32, null), m.cpu.link);
 }

@@ -1668,7 +1668,9 @@ fn advanceBlock(ptr: *u64, row: *u64, frac: *u32, stride: u64, dxt: u32) void {
 
 fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const tile = self.tiles[@as(u3, @truncate(word >> 24))];
-    if (!self.tex_set or tile.format != self.tex_format or tile.size != self.tex_size) return error.Refused;
+    // Load Block SL/TL/SH are 12.0 texel indices. The DRAM span uses the
+    // texture image size; the tile supplies TMEM origin and line stride only.
+    if (!self.tex_set) return error.Refused;
     const bpp = texelBytes(self.tex_format, self.tex_size) orelse return error.Refused;
     const uls: u32 = corner(word, 44);
     const ult: u32 = corner(word, 32);
@@ -1737,6 +1739,8 @@ fn texelBytes(format: u3, size: u2) ?u32 {
     if (format == 2 and size == 1) return 1;
     if (format == 3 and size == 2) return 2;
     if ((format == 3 or format == 4) and size == 1) return 1;
+    // I16: 4-bit I/CI/IA tiles load as 16-bit (gDPLoadTextureBlock_4b).
+    if (format == 4 and size == 2) return 2;
     return null;
 }
 
@@ -1751,7 +1755,7 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const ult = corner(word, 32);
     const lrs = corner(word, 12);
     const lrt = corner(word, 0);
-    // Corners are s10.5. Soft-refuse used to skip the whole load when any
+    // Corners are 10.2. Soft-refuse used to skip the whole load when any
     // low bits were set, so commercial lists left texture memory empty.
     const sl: i32 = @intCast(uls >> 2);
     const tl: i32 = @intCast(ult >> 2);
@@ -3212,7 +3216,7 @@ test "a fractional load tile copies the same texels" {
         const col: usize = index % 2;
         std.mem.writeInt(u16, aligned.rdram[0x800 + row_at * 4 + col * 2 ..][0..2], texel, .big);
     }
-    @memset(aligned.rdp.tmem[0..16], 0x5E);
+    @memset(aligned.rdp.tmem[0..32], 0x5E);
     try runList(&aligned, 0, &.{
         0x3D10000100000800,
         0x3510020000000000,
@@ -3222,15 +3226,15 @@ test "a fractional load tile copies the same texels" {
     var fraction = try fresh();
     defer fraction.deinit();
     @memcpy(fraction.rdram[0x800..0x808], aligned.rdram[0x800..0x808]);
-    @memset(fraction.rdp.tmem[0..16], 0x5E);
+    @memset(fraction.rdp.tmem[0..32], 0x5E);
     try runList(&fraction, 0, &.{
         0x3D10000100000800,
         0x3510020000000000,
-        // Same 2 by 2 tile with s10.5 low bits set on every corner.
-        0x3400010010014015,
+        // Same 2 by 2 tile with 10.2 low bits set on every corner.
+        0x3400100100005005,
     });
-    try std.testing.expectEqualSlices(u8, aligned.rdp.tmem[0..8], fraction.rdp.tmem[0..8]);
-    try std.testing.expectEqual(@as(u8, 0x5E), fraction.rdp.tmem[8]);
+    try std.testing.expectEqualSlices(u8, aligned.rdp.tmem[0..16], fraction.rdp.tmem[0..16]);
+    try std.testing.expectEqual(@as(u8, 0x5E), fraction.rdp.tmem[16]);
     try std.testing.expect(!fraction.cpu.stopped);
 }
 
@@ -3708,6 +3712,21 @@ test "a color-index block load copies the indexed bytes" {
     try loadBlock(&m.rdp, @as(u64, 1) << 12, m.rdram);
     try std.testing.expectEqual(@as(u8, 0x11), m.rdp.tmem[0]);
     try std.testing.expectEqual(@as(u8, 0x22), m.rdp.tmem[1]);
+}
+
+test "load block copies intensity-16 without matching the tile format" {
+    var m = try fresh();
+    defer m.deinit();
+    m.rdp.tex_set = true;
+    m.rdp.tex_format = 4;
+    m.rdp.tex_size = 2;
+    m.rdp.tex_width = 1;
+    m.rdp.tex_addr = 0x800;
+    m.rdram[0x800] = 0xAB;
+    m.rdram[0x801] = 0xCD;
+    try loadBlock(&m.rdp, 0, m.rdram);
+    try std.testing.expectEqual(@as(u8, 0xAB), m.rdp.tmem[0]);
+    try std.testing.expectEqual(@as(u8, 0xCD), m.rdp.tmem[1]);
 }
 
 test "load tlut paints index 0 red and index 1 green" {
