@@ -1080,14 +1080,38 @@ fn blendRgb(a: Rgb, b: Rgb, f: u8) Rgb {
 fn sampleFiltered(self: *const Rdp, tile: Tile, s: TexPos, t: TexPos, filt: u2) ?Rgb {
     const ss = shiftPos(s, tile.shift_s);
     const tt = shiftPos(t, tile.shift_t);
-    const c00 = gameTexel(self, tile, ss.i, tt.i) orelse return null;
     const sf: u8 = if (filt == 3) 128 else ss.f;
     const tf: u8 = if (filt == 3) 128 else tt.f;
+    if (tile.format == 0 and tile.size == 2) {
+        const c00 = rgba16Texel(self, tile, ss.i, tt.i) orelse return null;
+        if (sf == 0 and tf == 0) return c00;
+        const c10 = rgba16Texel(self, tile, ss.i + 1, tt.i) orelse c00;
+        const c01 = rgba16Texel(self, tile, ss.i, tt.i + 1) orelse c00;
+        const c11 = rgba16Texel(self, tile, ss.i + 1, tt.i + 1) orelse c10;
+        return blendRgb(blendRgb(c00, c10, sf), blendRgb(c01, c11, sf), tf);
+    }
+    const c00 = gameTexel(self, tile, ss.i, tt.i) orelse return null;
     if (sf == 0 and tf == 0) return c00;
     const c10 = gameTexel(self, tile, ss.i + 1, tt.i) orelse c00;
     const c01 = gameTexel(self, tile, ss.i, tt.i + 1) orelse c00;
     const c11 = gameTexel(self, tile, ss.i + 1, tt.i + 1) orelse c10;
     return blendRgb(blendRgb(c00, c10, sf), blendRgb(c01, c11, sf), tf);
+}
+
+fn rgba16Texel(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
+    const tt = tileIndex(t, tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return null;
+    const ss = tileIndex(s, tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return null;
+    const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
+    return rgba16(pix);
+}
+
+fn rgba16(pix: u16) Rgb {
+    return .{
+        .r = expand5(@truncate(pix >> 11)),
+        .g = expand5(@truncate(pix >> 6)),
+        .b = expand5(@truncate(pix >> 1)),
+        .a = if (pix & 1 == 0) 0 else 255,
+    };
 }
 
 fn clampChan(value: i64) u8 {
@@ -1278,9 +1302,12 @@ fn gameCoord(coord: i32, mask: u4, mirror: bool, clamp_edge: bool, lo: u12, hi: 
     }
     if (mask != 0) {
         const size: i32 = @as(i32, 1) << @intCast(mask);
-        if (!mirror) return @mod(coord, size);
+        if (!mirror) {
+            if (coord >= 0) return coord & (size - 1);
+            return @mod(coord, size);
+        }
         const period = size * 2;
-        const wrapped = @mod(coord, period);
+        const wrapped = if (coord >= 0) coord & (period - 1) else @mod(coord, period);
         if (wrapped >= size) return period - 1 - wrapped;
         return wrapped;
     }
@@ -1668,12 +1695,7 @@ fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
 fn decodeTexel(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
     if (tile.format == 0 and tile.size == 2) {
         const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
-        return .{
-            .r = expand5(@truncate(pix >> 11)),
-            .g = expand5(@truncate(pix >> 6)),
-            .b = expand5(@truncate(pix >> 1)),
-            .a = if (pix & 1 == 0) 0 else 255,
-        };
+        return rgba16(pix);
     }
     if (tile.format == 2 and tile.size == 1) {
         const at = byteAt(tile, ss, tt) orelse return null;

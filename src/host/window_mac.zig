@@ -19,6 +19,24 @@ extern "c" fn CGEventSourceKeyState(state: i32, key: u16) bool;
 extern "c" fn CGEventSourceButtonState(state: i32, button: u32) bool;
 extern "c" var kCFRunLoopDefaultMode: ?*anyopaque;
 extern "c" fn CFRunLoopRunInMode(mode: ?*anyopaque, seconds: f64, return_after_source: u8) i32;
+extern "c" fn CGColorSpaceCreateDeviceRGB() ?*anyopaque;
+extern "c" fn CGColorSpaceRelease(space: ?*anyopaque) void;
+extern "c" fn CGDataProviderCreateWithData(info: ?*anyopaque, data: [*]const u8, size: usize, release: ?*const anyopaque) ?*anyopaque;
+extern "c" fn CGDataProviderRelease(provider: ?*anyopaque) void;
+extern "c" fn CGImageCreate(
+    width: usize,
+    height: usize,
+    bits_per_component: usize,
+    bits_per_pixel: usize,
+    bytes_per_row: usize,
+    space: ?*anyopaque,
+    bitmap_info: u32,
+    provider: ?*anyopaque,
+    decode: ?*const f64,
+    interpolate: u8,
+    intent: i32,
+) ?*anyopaque;
+extern "c" fn CGImageRelease(image: ?*anyopaque) void;
 
 const Pixel = extern struct { r: u8, g: u8, b: u8, a: u8 };
 
@@ -27,7 +45,7 @@ const Session = struct {
     window: Id = null,
     view: Id = null,
     menu: Id = null,
-    bmp: []u8 = &.{},
+    rgba: []u8 = &.{},
     pix_w: u32 = 0,
     pix_h: u32 = 0,
     shown: bool = false,
@@ -77,8 +95,8 @@ pub fn paint(pixels: []const u8, width: u32, height: u32, win_w: u32, win_h: u32
     if (session.window == null or session.pix_w != width or session.pix_h != height) {
         try ensure(width, height, win_w, win_h);
     }
-    fillBmp(session.bmp, pixels, width, height);
-    try showBmp(session.bmp);
+    fillRgba(session.rgba, pixels);
+    try showRgba(session.rgba, width, height);
     if (!session.shown) {
         _ = msg1(session.window, "makeKeyAndOrderFront:", null);
         _ = msg1u8(session.app, "activateIgnoringOtherApps:", 1);
@@ -88,51 +106,33 @@ pub fn paint(pixels: []const u8, width: u32, height: u32, win_w: u32, win_h: u32
 
 fn ensure(width: u32, height: u32, win_w: u32, win_h: u32) error{Failed}!void {
     if (session.window == null) try openShell(win_w, win_h);
-    const stride = (width * 3 + 3) & ~@as(u32, 3);
-    const file_size: u32 = 54 + stride * height;
-    if (session.bmp.len != 0) std.heap.page_allocator.free(session.bmp);
-    const bmp = std.heap.page_allocator.alloc(u8, file_size) catch return error.Failed;
-    writeHeader(bmp, width, height, file_size);
-    session.bmp = bmp;
+    const bytes = @as(usize, width) * height * 4;
+    if (session.rgba.len != 0) std.heap.page_allocator.free(session.rgba);
+    session.rgba = std.heap.page_allocator.alloc(u8, bytes) catch return error.Failed;
     session.pix_w = width;
     session.pix_h = height;
 }
 
-fn writeHeader(bmp: []u8, width: u32, height: u32, file_size: u32) void {
-    @memset(bmp[0..54], 0);
-    bmp[0] = 'B';
-    bmp[1] = 'M';
-    std.mem.writeInt(u32, bmp[2..6], file_size, .little);
-    std.mem.writeInt(u32, bmp[10..14], 54, .little);
-    std.mem.writeInt(u32, bmp[14..18], 40, .little);
-    std.mem.writeInt(i32, bmp[18..22], @intCast(width), .little);
-    std.mem.writeInt(i32, bmp[22..26], @intCast(height), .little);
-    std.mem.writeInt(u16, bmp[26..28], 1, .little);
-    std.mem.writeInt(u16, bmp[28..30], 24, .little);
-}
-
-fn fillBmp(bmp: []u8, pixels: []const u8, width: u32, height: u32) void {
+fn fillRgba(dst: []u8, pixels: []const u8) void {
     const src = std.mem.bytesAsSlice(Pixel, pixels);
-    const stride = (width * 3 + 3) & ~@as(u32, 3);
-    var y: u32 = 0;
-    while (y < height) : (y += 1) {
-        const row = src[y * width ..][0..width];
-        const dst = bmp[54 + @as(usize, height - 1 - y) * stride ..];
-        var x: u32 = 0;
-        while (x < width) : (x += 1) {
-            const at = @as(usize, x) * 3;
-            dst[at] = row[x].b;
-            dst[at + 1] = row[x].g;
-            dst[at + 2] = row[x].r;
-        }
+    const out = std.mem.bytesAsSlice(Pixel, dst);
+    for (src, out) |pixel, *slot| {
+        slot.* = .{ .r = pixel.r, .g = pixel.g, .b = pixel.b, .a = 255 };
     }
 }
 
-fn showBmp(bmp: []u8) error{Failed}!void {
+fn showRgba(rgba: []u8, width: u32, height: u32) error{Failed}!void {
     const held = autorelease();
     defer drain(held);
-    const data = msgBytes(class("NSData"), "dataWithBytes:length:", bmp.ptr, bmp.len) orelse return error.Failed;
-    const image = msg1(msg0(class("NSImage"), "alloc"), "initWithData:", data) orelse return error.Failed;
+    const space = CGColorSpaceCreateDeviceRGB() orelse return error.Failed;
+    defer CGColorSpaceRelease(space);
+    const provider = CGDataProviderCreateWithData(null, rgba.ptr, rgba.len, null) orelse return error.Failed;
+    defer CGDataProviderRelease(provider);
+    // RGBA in memory, alpha already forced solid.
+    const cg = CGImageCreate(width, height, 8, 32, @as(usize, width) * 4, space, 3, provider, null, 0, 0) orelse return error.Failed;
+    defer CGImageRelease(cg);
+    const size = NSSize{ .width = @floatFromInt(width), .height = @floatFromInt(height) };
+    const image = msgImage(msg0(class("NSImage"), "alloc"), "initWithCGImage:size:", cg, size) orelse return error.Failed;
     _ = msg1(session.view, "setImage:", image);
     _ = msg0(image, "release");
     drawNow();
@@ -350,7 +350,7 @@ const about_logo_dark = logos.dark;
 const about_logo_w: f64 = 989;
 const about_logo_h: f64 = 204;
 
-/// Dock and Cmd-Tab icon. The PNG is the ULTRAZ64 wordmark on a black square.
+/// Dock and Cmd-Tab icon. The PNG is the console character on an orange square.
 fn installAppIcon(app: Id) void {
     const image = appIconImage() orelse return;
     _ = msg1(app, "setApplicationIconImage:", image);
@@ -651,6 +651,12 @@ fn msg1(recv: Id, name: [*:0]const u8, arg: Id) Id {
     const F = *const fn (Id, Sel, Id) callconv(.c) Id;
     const f: F = @ptrCast(&objc_msgSend);
     return f(recv, selector(name), arg);
+}
+
+fn msgImage(recv: Id, name: [*:0]const u8, image: ?*anyopaque, size: NSSize) Id {
+    const F = *const fn (Id, Sel, ?*anyopaque, NSSize) callconv(.c) Id;
+    const f: F = @ptrCast(&objc_msgSend);
+    return f(recv, selector(name), image, size);
 }
 
 fn msgAt(recv: Id, index: i64) Id {

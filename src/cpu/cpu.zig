@@ -665,13 +665,13 @@ pub const Cpu = struct {
                 return .next;
             }
             const data = self.reg(dest);
-            if (m.write(.physical, physical, width, data)) |fault| return memoryFault(fault, true);
+            if (self.physWrite(m, physical, width, data)) |flow| return flow;
             self.setReg(dest, 1);
             self.link = null;
             return .next;
         }
-        const value = switch (m.read(.physical, physical, width)) {
-            .fault => |fault| return memoryFault(fault, false),
+        const value = switch (self.physRead(m, physical, width)) {
+            .flow => |flow| return flow,
             .value => |loaded| loaded,
         };
         self.setReg(dest, if (width == .double) value else sext32(@truncate(value)));
@@ -749,21 +749,38 @@ pub const Cpu = struct {
     fn virtRead(self: *Cpu, m: *Machine, addr: u64, width: bus.Width) Loaded {
         switch (self.resolve(addr, width, false)) {
             .flow => |flow| return .{ .flow = flow },
-            .physical => |phys| switch (m.read(.physical, phys, width)) {
-                .value => |value| return .{ .value = value },
-                .fault => |fault| return .{ .flow = memoryFault(fault, false) },
-            },
+            .physical => |phys| return self.physRead(m, phys, width),
         }
     }
 
     fn virtWrite(self: *Cpu, m: *Machine, addr: u64, width: bus.Width, value: u64) ?Flow {
         switch (self.resolve(addr, width, true)) {
             .flow => |flow| return flow,
-            .physical => |phys| {
-                if (m.write(.physical, phys, width, value)) |fault| return memoryFault(fault, true);
-                return null;
-            },
+            .physical => |phys| return self.physWrite(m, phys, width, value),
         }
+    }
+
+    fn physRead(self: *Cpu, m: *Machine, phys: u32, width: bus.Width) Loaded {
+        _ = self;
+        const nbytes = width.bytes();
+        if (@as(u64, phys) + nbytes <= m.size) {
+            return .{ .value = readRam(m.rdram[phys..][0..nbytes]) };
+        }
+        return switch (m.read(.physical, phys, width)) {
+            .value => |value| .{ .value = value },
+            .fault => |fault| .{ .flow = memoryFault(fault, false) },
+        };
+    }
+
+    fn physWrite(self: *Cpu, m: *Machine, phys: u32, width: bus.Width, value: u64) ?Flow {
+        _ = self;
+        const nbytes = width.bytes();
+        if (@as(u64, phys) + nbytes <= m.size) {
+            writeRam(m.rdram[phys..][0..nbytes], value);
+            return null;
+        }
+        if (m.write(.physical, phys, width, value)) |fault| return memoryFault(fault, true);
+        return null;
     }
 
     fn fetchWord(self: *Cpu, m: *Machine, pc: u64) union(enum) { word: u32, flow: Flow } {
@@ -773,6 +790,26 @@ pub const Cpu = struct {
         };
     }
 };
+
+fn readRam(bytes: []const u8) u64 {
+    return switch (bytes.len) {
+        1 => bytes[0],
+        2 => std.mem.readInt(u16, bytes[0..2], .big),
+        4 => std.mem.readInt(u32, bytes[0..4], .big),
+        8 => std.mem.readInt(u64, bytes[0..8], .big),
+        else => unreachable,
+    };
+}
+
+fn writeRam(bytes: []u8, value: u64) void {
+    switch (bytes.len) {
+        1 => bytes[0] = @truncate(value),
+        2 => std.mem.writeInt(u16, bytes[0..2], @truncate(value), .big),
+        4 => std.mem.writeInt(u32, bytes[0..4], @truncate(value), .big),
+        8 => std.mem.writeInt(u64, bytes[0..8], value, .big),
+        else => unreachable,
+    }
+}
 
 fn tlbIndex(value: u64) ?u5 {
     if ((value & 0x7FFFFFFF) > 31) return null;
