@@ -1,4 +1,5 @@
-//! Video interface. Identity scale only. 16-bit and 32-bit frames.
+//! Video interface. Horizontal scale 0x200 is one framebuffer pixel per output pixel.
+//! Vertical scale 0x400 is one framebuffer line per output line. 16-bit and 32-bit frames.
 //! A matching line latches the video interrupt until the line register is written.
 
 const mi_mod = @import("../bus/mi.zig");
@@ -101,16 +102,28 @@ pub const Vi = struct {
         const count = geo.width * geo.height;
         if (out.len < count) return error.PastMemory;
         const bpp: u32 = if (self.control & 3 == 3) 4 else 2;
-        const bytes = @as(u64, count) * bpp;
+        const last_y = sourceLine(self.vscale, geo.height - 1);
+        const bytes = (@as(u64, last_y) * geo.width + geo.width) * bpp;
         if (@as(u64, self.origin) + bytes > rdram.len) return error.PastMemory;
-        var index: u32 = 0;
-        while (index < count) : (index += 1) {
-            const at: usize = self.origin + index * bpp;
-            out[index] = if (bpp == 4) rgba32(rdram[at..][0..4]) else rgba16(stdRead16(rdram[at..][0..2]));
+        var y: u32 = 0;
+        while (y < geo.height) : (y += 1) {
+            const src_y = sourceLine(self.vscale, y);
+            var x: u32 = 0;
+            while (x < geo.width) : (x += 1) {
+                const at: usize = self.origin + (src_y * geo.width + x) * bpp;
+                out[y * geo.width + x] = if (bpp == 4) rgba32(rdram[at..][0..4]) else rgba16(stdRead16(rdram[at..][0..2]));
+            }
         }
         return count;
     }
 };
+
+/// Framebuffer line for an output line. Scale 0 keeps the older identity present used by fixtures.
+fn sourceLine(vscale: u32, y: u32) u32 {
+    const scale = vscale & 0xFFF;
+    if (scale == 0 or scale == 0x400) return y;
+    return (y * scale) >> 10;
+}
 
 fn rgba16(pixel: u16) Rgba {
     return .{
@@ -153,6 +166,28 @@ test "a full blank uses the longer scanline and a short one stays at 32" {
     try testing.expectEqual(@as(u32, 1488), Vi.lineInstructions(625));
     try testing.expectEqual(@as(u32, 32), Vi.lineInstructions(32));
     try testing.expectEqual(@as(u32, 32), Vi.lineInstructions(0));
+}
+
+test "a vertical scale below one repeats framebuffer lines" {
+    const std = @import("std");
+    const testing = std.testing;
+    var rdram: [32]u8 = @splat(0);
+    // Two source lines, two pixels, red then green.
+    std.mem.writeInt(u16, rdram[0..2], 0xF801, .big);
+    std.mem.writeInt(u16, rdram[2..4], 0xF801, .big);
+    std.mem.writeInt(u16, rdram[4..6], 0x07C1, .big);
+    std.mem.writeInt(u16, rdram[6..8], 0x07C1, .big);
+    // vrange span 8 is four output lines.
+    var vi = Vi{ .control = 2, .origin = 0, .width = 2, .vrange = 8, .vscale = 0x200 };
+    var out: [8]Rgba = undefined;
+    try testing.expectEqual(@as(u32, 8), try vi.present(&rdram, &out));
+    try testing.expectEqual(@as(u8, 255), out[0].r);
+    try testing.expectEqual(@as(u8, 255), out[2].r);
+    try testing.expectEqual(@as(u8, 0), out[0].g);
+    // Output line 2 samples source line 1 when the scale is one half.
+    try testing.expectEqual(@as(u8, 255), out[2 * 2].g);
+    try testing.expectEqual(@as(u8, 255), out[3 * 2].g);
+    try testing.expectEqual(@as(u8, 0), out[2 * 2].r);
 }
 
 test "a red 16-bit pixel expands by repeating its top bits" {

@@ -74,12 +74,27 @@ pub fn boot(m: *Machine, image: []const u8, identity: u32, video: Video) Error!v
     }
 
     m.cpu = .{};
+    m.rsp.r[4] = 0;
+    m.rsp.r[5] = 0;
+    m.rsp.r[6] = 0;
+    m.rsp.r[11] = 0;
     m.cpu.pc = pc;
     m.cpu.r[29] = 0xFFFFFFFFA4001FF0;
     m.cpu.r[20] = videoWord(video);
     m.cpu.r[22] = seed(kind);
     m.cpu.cop0.status = 0x34000000;
     m.cpu.cop0.config = 0x7006E463;
+    // IPL3 X105 leaves these RSP registers for OoT's rspboot check. A high-level boot skips IPL3, and a failed check clears signal 7 so later tasks corrupt RDRAM.
+    if (kind == .cic6105) {
+        m.rsp.r[4] = 0x03A04820;
+        m.rsp.r[5] = 0x0004E000;
+        m.rsp.r[6] = 0x25290004;
+        m.rsp.r[11] = 0x000003D8;
+    }
+    // CIC 6103 copies IPL3 from DMEM 0x4C0 to RDRAM 0. Excitebike reads the word at 0x284 and, if it is missing, parks the Z buffer on top of live code.
+    if (kind == .cic6103 and image.len >= 0x768 and m.rdram.len >= 0x2A8) {
+        @memcpy(m.rdram[0..0x2A8], image[0x4C0..0x768]);
+    }
 }
 
 const Kind = enum { homebrew, cic6101, cic6102, cic6103, cic6105, cic6106, cic7102 };
@@ -204,6 +219,13 @@ test "6103 subtracts 0x100000 and a bad identity writes nothing" {
     try std.testing.expectEqual(@as(u64, 0x78), m.cpu.r[22]);
     try std.testing.expectEqual(@as(u64, 0), m.cpu.r[20]);
     try std.testing.expectEqual(@as(u32, 6103), std.mem.readInt(u32, m.rdram[0x310..][0..4], .big));
+    image[0x744] = 0x24;
+    image[0x745] = 0x0B;
+    image[0x746] = 0x17;
+    image[0x747] = 0xD7;
+    try boot(&m, &image, 6103, .pal);
+    try std.testing.expectEqual(@as(u32, 0x240B17D7), std.mem.readInt(u32, m.rdram[0x284..][0..4], .big));
+    try std.testing.expectEqual(@as(u32, 6103), std.mem.readInt(u32, m.rdram[0x310..][0..4], .big));
 
     try boot(&m, &image, 6106, .mpal);
     try std.testing.expectEqual(@as(u64, 0x7FF25C00), m.cpu.pc);
@@ -214,4 +236,11 @@ test "6103 subtracts 0x100000 and a bad identity writes nothing" {
     try boot(&m, &image, 6105, .ntsc);
     try std.testing.expectEqual(@as(u64, 0x80125C00), m.cpu.pc);
     try std.testing.expectEqual(@as(u64, 0x91), m.cpu.r[22]);
+    try std.testing.expectEqual(@as(u32, 0x03A04820), m.rsp.r[4]);
+    try std.testing.expectEqual(@as(u32, 0x0004E000), m.rsp.r[5]);
+    try std.testing.expectEqual(@as(u32, 0x25290004), m.rsp.r[6]);
+    try std.testing.expectEqual(@as(u32, 0x000003D8), m.rsp.r[11]);
+    try boot(&m, &image, 6102, .ntsc);
+    try std.testing.expectEqual(@as(u32, 0), m.rsp.r[4]);
+    try std.testing.expectEqual(@as(u32, 0), m.rsp.r[11]);
 }

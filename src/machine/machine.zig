@@ -55,7 +55,9 @@ pub const Machine = struct {
 
     pub fn attachSave(self: *Machine, kind: u8, bytes: []u8) error{ UnknownKind, BadLength }!void {
         const selected: u8 = if (kind == 0) save_mod.headerByte(self.cart) else kind;
-        const resolved = try save_mod.resolve(selected);
+        var resolved = try save_mod.resolve(selected);
+        // Kind 1 is EEPROM. 512 bytes is 4 Kbit; 2048 bytes is 16 Kbit.
+        if (resolved == .eeprom and bytes.len == save_mod.eeprom16_len) resolved = .eeprom16;
         if (bytes.len != save_mod.sizeOf(resolved)) return error.BadLength;
         self.save = .{ .kind = resolved, .bytes = bytes };
     }
@@ -65,10 +67,15 @@ pub const Machine = struct {
             .physical => |value| value,
             .fault => |fault| return .{ .fault = fault },
         };
+        const nbytes = width.bytes();
+        // Instruction fetch and most loads land in RDRAM. Skip the device walk for that range.
+        if (@as(u64, physical) + nbytes <= self.size) {
+            return .{ .value = readInt(self.rdram[physical..][0..nbytes]) };
+        }
         if (self.readDevice(physical, width)) |found| return found;
-        const bytes = switch (bus.locate(self.size, self.cart.len, physical, width.bytes(), false)) {
-            .rdram => |offset| self.rdram[offset..][0..width.bytes()],
-            .cart => |offset| self.cart[offset..][0..width.bytes()],
+        const bytes = switch (bus.locate(self.size, self.cart.len, physical, nbytes, false)) {
+            .rdram => |offset| self.rdram[offset..][0..nbytes],
+            .cart => |offset| self.cart[offset..][0..nbytes],
             .fault => |fault| return .{ .fault = fault },
         };
         return .{ .value = readInt(bytes) };
@@ -79,14 +86,19 @@ pub const Machine = struct {
             .physical => |translated| translated,
             .fault => |fault| return fault,
         };
+        const nbytes = width.bytes();
+        if (@as(u64, physical) + nbytes <= self.size) {
+            writeInt(self.rdram[physical..][0..nbytes], value);
+            return null;
+        }
         switch (self.writeDevice(physical, width, value)) {
             .unclaimed => {},
             .ok => return null,
             .fault => |fault| return fault,
         }
-        switch (bus.locate(self.size, self.cart.len, physical, width.bytes(), true)) {
+        switch (bus.locate(self.size, self.cart.len, physical, nbytes, true)) {
             .rdram => |offset| {
-                writeInt(self.rdram[offset..][0..width.bytes()], value);
+                writeInt(self.rdram[offset..][0..nbytes], value);
                 return null;
             },
             // CPU stores into the cartridge window leave ROM alone and do not stop the run.
@@ -803,4 +815,48 @@ test "flash dma reads bytes and a write fills the buffer" {
     try std.testing.expectEqual(@as(u8, 0xA5), machine.save.buffer[0]);
     try std.testing.expectEqual(@as(u8, 0xA5), machine.save.buffer[7]);
     try std.testing.expectEqual(@as(u8, 1), flash[0]);
+}
+
+fn siDma(machine: *Machine, dram: u32, into_pif: bool) !void {
+    try std.testing.expect(machine.write(.physical, 0x04800000, .word, dram) == null);
+    const reg: u32 = if (into_pif) 0x04800010 else 0x04800004;
+    try std.testing.expect(machine.write(.physical, reg, .word, 0) == null);
+}
+
+test "an SI read runs a Controller Pak frame whose execute bit is already clear" {
+    const allocator = std.testing.allocator;
+    const cart = fixture();
+    var machine = try Machine.init(allocator, &cart, rdram_4mib);
+    defer machine.deinit();
+
+    const info = [_]u8{ 0xFF, 0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF, 0xFE };
+    @memset(machine.rdram[0..64], 0);
+    @memcpy(machine.rdram[0..info.len], &info);
+    machine.rdram[63] = 1;
+    try siDma(&machine, 0, true);
+    try siDma(&machine, 0, false);
+    try std.testing.expectEqual(@as(u8, 0x01), machine.rdram[6]);
+
+    const id_addr: u16 = 0x20 | 0x15;
+    @memset(machine.rdram[0..64], 0);
+    machine.rdram[0] = 0xFF;
+    machine.rdram[1] = 3;
+    machine.rdram[2] = 33;
+    machine.rdram[3] = 0x02;
+    machine.rdram[4] = @truncate(id_addr >> 8);
+    machine.rdram[5] = @truncate(id_addr);
+    machine.rdram[39] = 0xFE;
+    machine.rdram[63] = 1;
+    try siDma(&machine, 0, true);
+    try siDma(&machine, 0, false);
+    try std.testing.expectEqual(@as(u8, 0x55), machine.rdram[6]);
+
+    const fat_addr: u16 = 0x100 | 0x16;
+    machine.rdram[4] = @truncate(fat_addr >> 8);
+    machine.rdram[5] = @truncate(fat_addr);
+    machine.rdram[63] = 0;
+    try siDma(&machine, 0, true);
+    try siDma(&machine, 0, false);
+    try std.testing.expectEqual(@as(u8, 0x00), machine.rdram[6]);
+    try std.testing.expectEqual(@as(u8, 0x71), machine.rdram[7]);
 }

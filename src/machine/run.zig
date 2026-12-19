@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const boot_mod = @import("../cart/boot.zig");
+const save_mod = @import("../cart/save.zig");
 const machine_mod = @import("machine.zig");
 const vi_mod = @import("../video/vi.zig");
 
@@ -68,6 +69,14 @@ pub fn watch(
     const audio = try allocator.alloc(u8, 512 * 1024);
     defer allocator.free(audio);
     machine.ai.samples = audio;
+    var save_bytes: []u8 = &.{};
+    defer if (save_bytes.len != 0) allocator.free(save_bytes);
+    const save_kind = save_mod.guess(image);
+    if (save_kind != .none) {
+        save_bytes = try allocator.alloc(u8, save_mod.sizeOf(save_kind));
+        @memset(save_bytes, 0xFF);
+        try machine.attachSave(save_mod.kindByte(save_kind), save_bytes);
+    }
 
     var pixels: []Rgba = &.{};
     errdefer allocator.free(pixels);
@@ -79,7 +88,6 @@ pub fn watch(
     const want = blanks orelse std.math.maxInt(u32);
     while (seen < want and (instructions == null or retired < instructions.?)) {
         if (machine.cpu.stopped) break;
-        shedAudio(&machine);
         const before = machine.cpu.cop0.count;
         machine.cpu.run(&machine, 1);
         if (!machine.rsp.halted and !machine.cpu.stopped) {
@@ -91,6 +99,7 @@ pub fn watch(
         into_line += 1;
         if (into_line < vi_mod.Vi.lineInstructions(machine.vi.vsync) or machine.vi.vsync == 0) continue;
         into_line = 0;
+        shedAudio(&machine);
         machine.vi.line += 1;
         if (machine.vi.vsync != 0 and machine.vi.line >= machine.vi.vsync) {
             machine.vi.line = 0;
@@ -99,38 +108,30 @@ pub fn watch(
             const geo = machine.vi.geometry() catch {
                 width = 0;
                 height = 0;
-                allocator.free(pixels);
-                pixels = &.{};
                 continue;
             };
             if (geo.width == 0) {
                 width = 0;
                 height = 0;
-                allocator.free(pixels);
-                pixels = &.{};
             } else {
                 const count = geo.width * geo.height;
-                const next = try allocator.alloc(Rgba, count);
-                _ = machine.vi.present(machine.rdram, next) catch {
-                    allocator.free(next);
+                if (pixels.len != count) {
+                    allocator.free(pixels);
+                    pixels = try allocator.alloc(Rgba, count);
+                }
+                _ = machine.vi.present(machine.rdram, pixels) catch {
                     width = 0;
                     height = 0;
-                    allocator.free(pixels);
-                    pixels = &.{};
                     continue;
                 };
-                allocator.free(pixels);
-                pixels = next;
                 width = geo.width;
                 height = geo.height;
                 if (host) |live| {
                     const held = live.pad(live.ptr);
-                    machine.si.ports[0] = .{
-                        .present = true,
-                        .buttons = held.buttons,
-                        .x = held.x,
-                        .y = held.y,
-                    };
+                    machine.si.ports[0].present = true;
+                    machine.si.ports[0].buttons = held.buttons;
+                    machine.si.ports[0].x = held.x;
+                    machine.si.ports[0].y = held.y;
                     if (!live.show(live.ptr, pixels, width, height)) break;
                 }
             }

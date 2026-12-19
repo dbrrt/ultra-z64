@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="LICENSE"><img alt="License: GPL-2.0" src="https://img.shields.io/badge/License-GPL--2.0-blue.svg" /></a>
   <a href="https://ziglang.org/download/"><img alt="Zig 0.16.0" src="https://img.shields.io/badge/zig-0.16.0-f7a41d.svg" /></a>
   <a href="https://github.com/dbrrt/zig-ultra64/actions/workflows/test.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/dbrrt/zig-ultra64/test.yml?branch=main&label=tests" /></a>
 </p>
@@ -19,7 +20,8 @@
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#usage">Usage</a> ·
-  <a href="#build-from-source">Build from source</a>
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="#license">License</a>
 </p>
 
 <table>
@@ -105,3 +107,7 @@ Clone the repo, then run a task.
 | `zig build run -- …` | Run the ultra64 command |
 | `zig build wasm` | Build the browser player |
 | `just rebuild` | Delete the Zig cache and open Super Mario 64 |
+
+## License
+
+[GPL-2.0](LICENSE). Contributions submitted for inclusion in ultra64 are licensed as GPL-2.0, with no additional terms.

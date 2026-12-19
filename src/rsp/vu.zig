@@ -197,9 +197,10 @@ pub const Vu = struct {
 
     fn vmadh(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
         for (0..8) |n| {
-            const result = @as(i32, @bitCast(@as(u32, @truncate(self.accGet(n) >> 16)))) + asI16(vs.lane[n]) * asI16(vt.lane[n]);
-            self.hi[n] = @truncate(@as(u32, @bitCast(result)) >> 16);
-            self.md[n] = @truncate(@as(u32, @bitCast(result)));
+            // Product into bits 47:16 (same shift as vmudh). Signed i32 add of the high
+            // half used to panic when Paper Mario's title→file-select path saturated the acc.
+            const prod = @as(i64, asI16(vs.lane[n])) * @as(i64, asI16(vt.lane[n]));
+            self.accSet(n, self.accGet(n) +% @as(u64, @bitCast(prod << 16)));
             self.v[vd].lane[n] = self.saturate(n, true, 0x8000, 0x7FFF);
         }
     }

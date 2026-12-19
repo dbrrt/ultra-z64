@@ -11,7 +11,7 @@ dev *args:
     if [ -z "{{args}}" ]; then
         exec zig build -Doptimize=ReleaseFast run -- window
     fi
-    exec zig build run -- {{args}}
+    exec zig build -Doptimize=ReleaseFast run -- {{args}}
 
 # Drop the Zig cache, build again, and open Super Mario 64
 rebuild:

@@ -324,11 +324,11 @@ pub const Rsp = struct {
                 self.halted = true;
                 self.broke = true;
                 if (self.intbreak) mi.pending |= sp_pending;
-                // Signal 2 means the graphics task finished. The full-sync interrupt is held until this break so the task signal is seen first. A yield (signal 1) must leave both the pipe and that interrupt alone, or the rest of the model is never drawn.
-                if ((self.signals & 4) != 0) if (self.dpc) |dpc| {
-                    if (dpc.pipe_busy or dpc.dp_late) {
-                        dpc.pipe_busy = false;
+                // A held full-sync raises DP on the graphics task-done break (signal 2). Yield (signal 1) must not, even when signal 2 is also set. Only dp_late counts — a yielded frame can leave pipe_busy set, and the audio task's done break must not retire the graphics RDP ownership.
+                if ((self.signals & 2) == 0 and (self.signals & 4) != 0) if (self.dpc) |dpc| {
+                    if (dpc.dp_late) {
                         dpc.dp_late = false;
+                        dpc.pipe_busy = false;
                         mi.pending |= mi_mod.Mi.dp_bit;
                     }
                 };
@@ -877,22 +877,46 @@ test "semaphore through the main processor and through mfc0" {
     defer yielded.deinit();
     yielded.rsp.dpc = &yielded.rdp;
     yielded.rdp.pipe_busy = true;
-    yielded.rsp.signals = 1;
+    yielded.rsp.signals = 2; // SIG1 = yield
     yielded.rsp.halted = false;
     putWords(&yielded.rsp.imem, &.{0x0000000D});
     try std.testing.expectEqual(@as(u32, 1), yielded.rsp.run(yielded.rdram, &yielded.mi, 1));
     try std.testing.expect(yielded.rdp.pipe_busy);
     try std.testing.expect(yielded.mi.pending & mi_mod.Mi.dp_bit == 0);
 
+    // Yield with leftover SIG2 must still leave the display interrupt alone.
+    var yield_both = try fresh();
+    defer yield_both.deinit();
+    yield_both.rsp.dpc = &yield_both.rdp;
+    yield_both.rdp.dp_late = true;
+    yield_both.rsp.signals = 2 | 4;
+    yield_both.rsp.halted = false;
+    putWords(&yield_both.rsp.imem, &.{0x0000000D});
+    try std.testing.expectEqual(@as(u32, 1), yield_both.rsp.run(yield_both.rdram, &yield_both.mi, 1));
+    try std.testing.expect(yield_both.rdp.dp_late);
+    try std.testing.expect(yield_both.mi.pending & mi_mod.Mi.dp_bit == 0);
+
+    // Audio (or any) task-done must not retire a yielded frame's pipe_busy as a display interrupt.
+    var audio_over_yield = try fresh();
+    defer audio_over_yield.deinit();
+    audio_over_yield.rsp.dpc = &audio_over_yield.rdp;
+    audio_over_yield.rdp.pipe_busy = true;
+    audio_over_yield.rsp.signals = 4;
+    audio_over_yield.rsp.halted = false;
+    putWords(&audio_over_yield.rsp.imem, &.{0x0000000D});
+    try std.testing.expectEqual(@as(u32, 1), audio_over_yield.rsp.run(audio_over_yield.rdram, &audio_over_yield.mi, 1));
+    try std.testing.expect(audio_over_yield.rdp.pipe_busy);
+    try std.testing.expect(audio_over_yield.mi.pending & mi_mod.Mi.dp_bit == 0);
+
     var done = try fresh();
     defer done.deinit();
     done.rsp.dpc = &done.rdp;
-    done.rdp.pipe_busy = true;
+    done.rdp.dp_late = true;
     done.rsp.signals = 4;
     done.rsp.halted = false;
     putWords(&done.rsp.imem, &.{0x0000000D});
     try std.testing.expectEqual(@as(u32, 1), done.rsp.run(done.rdram, &done.mi, 1));
-    try std.testing.expect(!done.rdp.pipe_busy);
+    try std.testing.expect(!done.rdp.dp_late);
     try std.testing.expect(done.mi.pending & mi_mod.Mi.dp_bit != 0);
 
     var step = try fresh();

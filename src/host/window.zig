@@ -90,9 +90,9 @@ pub fn inform(title: [*:0]const u8, body: [*:0]const u8) void {
     backend.inform(title, body);
 }
 
-/// Frames a second the cartridge presents. The Linux window holds each frame that long. The macOS window does not hold a frame.
+/// Frames a second the cartridge presents. The window holds each frame that long.
 pub fn setRate(hz: u32) void {
-    if (builtin.os.tag != .linux) return;
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return;
     backend.setRate(hz);
 }
 

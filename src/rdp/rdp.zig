@@ -365,7 +365,9 @@ fn apply(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
             self.combine_set = true;
             self.combine = word;
         },
-        0x3D => storeTexture(self, word),
+        0x3D => {
+            storeTexture(self, word);
+        },
         0x3E => storeDepth(self, word),
         0x3F => storeColor(self, word),
         else => {},
@@ -439,8 +441,16 @@ fn storeTile(self: *Rdp, word: u64) void {
         .mask_s = @truncate(word >> 4),
         .shift_s = @truncate(word),
         // A 32-bit row keeps red and green on this line and blue and alpha in the other half of texture memory. The line is the 16-bit stride.
-        .packed16 = siz == 3 and self.tex_width != 0 and @as(u32, line) * 4 == self.tex_width,
+        // Width 1 is the unset image: games often SetTile before SetTextureImage, and the later load uses the real width.
+        .packed16 = split32Line(siz, line, self.tex_width),
     };
+}
+
+/// A 32-bit tile stores two bytes per texel on the line. The match is the image width, or any non-zero line while the image width is still the unset 1.
+fn split32Line(size: u2, line: u16, width: u32) bool {
+    if (size != 3 or line == 0 or width == 0) return false;
+    if (width == 1) return true;
+    return @as(u32, line) * 4 == width;
 }
 
 const Span = struct { s: i32, t: i32, x: i32, y: i32 };
@@ -456,14 +466,24 @@ fn shadeChan(base: u32, dx: u32, x: i32) Error!u8 {
 fn paintShade(self: *Rdp, words: []const u64, rdram: []u8) Error!void {
     const op: u6 = @truncate(words[0] >> 56);
     const cycle: u2 = @truncate(self.modes >> 52);
-    if (cycle != 0 or op & 2 != 0 or op & 1 != 0) return;
+    if (cycle != 0 or op & 2 != 0 or op & 1 != 0) {
+        return;
+    }
     if (!self.color_set) return;
-    if (self.color_format != 0 or self.color_size != 2) return error.Refused;
-    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1 or (self.modes & 1) == 1) return error.Refused;
+    if (self.color_format != 0 or self.color_size != 2) {
+        return error.Refused;
+    }
+    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1 or (self.modes & 1) == 1) {
+        return error.Refused;
+    }
     if (words.len < 12) return error.Short;
-    if (words[8] != 0 or words[9] != 0 or words[10] != 0 or words[11] != 0) return error.Refused;
+    if (words[8] != 0 or words[9] != 0 or words[10] != 0 or words[11] != 0) {
+        return error.Refused;
+    }
     const drdx: u32 = @truncate(words[6] >> 32);
-    if (@as(u32, @truncate(words[6])) != 0 or words[7] != 0) return error.Refused;
+    if (@as(u32, @truncate(words[6])) != 0 or words[7] != 0) {
+        return error.Refused;
+    }
     const header = words[0];
     const yh = fixed14(header, 32);
     const ym = fixed14(header, 16);
@@ -474,8 +494,12 @@ fn paintShade(self: *Rdp, words: []const u64, rdram: []u8) Error!void {
     const dxh = fixed16(words[2], false);
     const dxm = fixed16(words[3], false);
     const dxl = fixed16(words[1], false);
-    if ((yh | ym | yl) & 3 != 0) return error.Refused;
-    if ((xh | xm | xl | dxh | dxm | dxl) & 0xFFFF != 0) return error.Refused;
+    if ((yh | ym | yl) & 3 != 0) {
+        return error.Refused;
+    }
+    if ((xh | xm | xl | dxh | dxm | dxl) & 0xFFFF != 0) {
+        return error.Refused;
+    }
     const y0 = yh >> 2;
     const y1 = yl >> 2;
     const ym_px = ym >> 2;
@@ -495,8 +519,12 @@ fn paintShade(self: *Rdp, words: []const u64, rdram: []u8) Error!void {
         var x = left;
         while (x < right) : (x += 1) {
             if (!inside(self, x, y)) continue;
-            if (count == painted.len) return error.Refused;
-            if (dest(self, x, y, 2, rdram.len) == null) return error.Refused;
+            if (count == painted.len) {
+                return error.Refused;
+            }
+            if (dest(self, x, y, 2, rdram.len) == null) {
+                return error.Refused;
+            }
             painted[count] = .{
                 .x = x,
                 .y = y,
@@ -611,7 +639,12 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
     }
     const compare_z = z_on and (self.modes & (1 << 4)) != 0;
     const write_z = z_on and (self.modes & (1 << 5)) != 0;
-    const persp = (self.modes & (@as(u64, 1) << 51)) != 0;
+    // Paper Mario speech bubbles enable G_TP_PERSP on orthographic CI4 quads. With the
+    // non-perspective coefficient layout that path produces (s<<10)/w ≈ texel*1024, so the
+    // 8-wide mid tile wraps every pixel into vertical multicolour noise. Skip the divide for
+    // CI4 without a Z compare; 3D colour-index meshes keep perspective.
+    const want_persp = (self.modes & (@as(u64, 1) << 51)) != 0;
+    const persp = want_persp and (compare_z or tile.format != 2 or tile.size != 0);
     const flat = primRgb(self);
     var y: i32 = y0;
     // XH, XM, and the attributes are valid at the fractional yh. XL is valid at the fractional ym.
@@ -771,8 +804,18 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
                     } else null;
                     // A missed sample is outside the tile. Painting zero there cuts a black line through the picture.
                     if (textured and texel == null) continue;
+                    // Two-cycle TEXEL1 is the next tile. OoT's sky and field blend that tile by primitive or environment alpha.
+                    const texel1 = if (textured and two) blk: {
+                        const next = self.tiles[@as(u3, @truncate(header >> 48)) +% 1];
+                        if (filt >= 2 or two) {
+                            break :blk sampleFiltered(self, next, projectFixed(s_pix, w_pix, persp), projectFixed(t_pix, w_pix, persp), filt) orelse texel;
+                        }
+                        const ss = projectTexel(s_pix, w_pix, persp);
+                        const tt = projectTexel(t_pix, w_pix, persp);
+                        break :blk gameTexel(self, next, shiftTexel(ss, next.shift_s), shiftTexel(tt, next.shift_t)) orelse texel;
+                    } else texel;
                     const rgb = if (self.combine_set)
-                        mixedColor(self, texel orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, shade)
+                        mixedColor(self, texel orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, texel1 orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, shade)
                     else if (texel) |got| (if (shaded) modulate(got, shade) else got) else shade;
                     // Bit 0 is the alpha compare. Bit 12 is coverage-from-alpha: a clear texel is not painted, so a sprite keeps the picture behind it.
                     if (rejectsClear(self.modes, rgb.a, textured and tile.format != 4)) continue;
@@ -1087,10 +1130,11 @@ fn oneColor() Rgb {
     return .{ .r = 255, .g = 255, .b = 255, .a = 255 };
 }
 
-fn colorOf(self: *const Rdp, id: u32, texel: Rgb, shade: Rgb, combined: Rgb) Rgb {
+fn colorOf(self: *const Rdp, id: u32, texel: Rgb, texel1: Rgb, shade: Rgb, combined: Rgb) Rgb {
     return switch (id) {
         0 => combined,
-        1, 2 => texel,
+        1 => texel,
+        2 => texel1,
         3 => .{ .r = self.prim_r, .g = self.prim_g, .b = self.prim_b, .a = self.prim_a },
         4 => shade,
         5 => .{ .r = self.env_r, .g = self.env_g, .b = self.env_b, .a = self.env_a },
@@ -1106,19 +1150,22 @@ fn mixCh(a: i32, b: i32, c: i32, d: i32) u8 {
     return @intCast(value);
 }
 
-fn scale(mux: u32, ch: u8) i32 {
-    if (mux == 6) return 256;
+/// Alpha multiplier. Mux 6 is the primitive LOD fraction, not 1. Mux 7 is zero.
+fn scale(self: *const Rdp, mux: u32, ch: u8) i32 {
+    if (mux == 6) return self.prim_lod;
+    if (mux == 7) return 0;
     return ch;
 }
 
 /// Multiplier for one combiner channel. Sources 7 and above are a single alpha, shared by red, green, and blue. Shade alpha is 11, so a lit logo stays the texel instead of turning black.
-fn factor(self: *const Rdp, mux: u32, channel: u8, texel: Rgb, shade: Rgb, combined: Rgb) i32 {
+fn factor(self: *const Rdp, mux: u32, channel: u8, texel: Rgb, texel1: Rgb, shade: Rgb, combined: Rgb) i32 {
     if (mux == 6) return 256;
     if (mux >= 16) return 0;
     if (mux >= 7) {
         const alpha: u8 = switch (mux) {
             7 => combined.a,
-            8, 9 => texel.a,
+            8 => texel.a,
+            9 => texel1.a,
             10 => self.prim_a,
             11 => shade.a,
             12 => self.env_a,
@@ -1130,29 +1177,30 @@ fn factor(self: *const Rdp, mux: u32, channel: u8, texel: Rgb, shade: Rgb, combi
     return channel;
 }
 
-fn evalCycle(self: *const Rdp, second: bool, texel: Rgb, shade: Rgb, combined: Rgb) Rgb {
+fn evalCycle(self: *const Rdp, second: bool, texel: Rgb, texel1: Rgb, shade: Rgb, combined: Rgb) Rgb {
     const inn = cycleIn(self.combine, second);
-    const a = colorOf(self, if (inn.a >= 8) 31 else inn.a, texel, shade, combined);
-    const b = colorOf(self, if (inn.b >= 8) 31 else inn.b, texel, shade, combined);
-    const c = colorOf(self, inn.c, texel, shade, combined);
-    const d = colorOf(self, inn.d, texel, shade, combined);
-    const aa = colorOf(self, inn.aa, texel, shade, combined);
-    const ab = colorOf(self, inn.ab, texel, shade, combined);
-    const ac = colorOf(self, inn.ac, texel, shade, combined);
-    const ad = colorOf(self, inn.ad, texel, shade, combined);
+    const a = colorOf(self, if (inn.a >= 8) 31 else inn.a, texel, texel1, shade, combined);
+    const b = colorOf(self, if (inn.b >= 8) 31 else inn.b, texel, texel1, shade, combined);
+    const c = colorOf(self, inn.c, texel, texel1, shade, combined);
+    const d = colorOf(self, inn.d, texel, texel1, shade, combined);
+    const aa = colorOf(self, inn.aa, texel, texel1, shade, combined);
+    const ab = colorOf(self, inn.ab, texel, texel1, shade, combined);
+    const ac = colorOf(self, inn.ac, texel, texel1, shade, combined);
+    const ad = colorOf(self, inn.ad, texel, texel1, shade, combined);
     return .{
-        .r = mixCh(a.r, b.r, factor(self, inn.c, c.r, texel, shade, combined), d.r),
-        .g = mixCh(a.g, b.g, factor(self, inn.c, c.g, texel, shade, combined), d.g),
-        .b = mixCh(a.b, b.b, factor(self, inn.c, c.b, texel, shade, combined), d.b),
-        .a = mixCh(aa.a, ab.a, scale(inn.ac, ac.a), ad.a),
+        .r = mixCh(a.r, b.r, factor(self, inn.c, c.r, texel, texel1, shade, combined), d.r),
+        .g = mixCh(a.g, b.g, factor(self, inn.c, c.g, texel, texel1, shade, combined), d.g),
+        .b = mixCh(a.b, b.b, factor(self, inn.c, c.b, texel, texel1, shade, combined), d.b),
+        .a = mixCh(aa.a, ab.a, scale(self, inn.ac, ac.a), ad.a),
     };
 }
 
-fn mixedColor(self: *const Rdp, texel: Rgb, shade: Rgb) Rgb {
+fn mixedColor(self: *const Rdp, texel: Rgb, texel1: Rgb, shade: Rgb) Rgb {
     const two = @as(u2, @truncate(self.modes >> 52)) == 1;
     var combined = Rgb{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    if (two) combined = evalCycle(self, false, texel, shade, combined);
-    return evalCycle(self, true, texel, shade, combined);
+    if (two) combined = evalCycle(self, false, texel, texel1, shade, combined);
+    // The second cycle keeps the primitive tile. OoT's second cycle multiplies the first result by shade and does not read TEXEL1.
+    return evalCycle(self, true, texel, texel1, shade, combined);
 }
 
 fn modulate(texel: Rgb, shade: Rgb) Rgb {
@@ -1203,7 +1251,7 @@ fn rectPixel(self: *const Rdp, texel: Rgb) Rgb {
             .a = texel.a,
         };
     }
-    return mixedColor(self, texel, rectShade(self));
+    return mixedColor(self, texel, texel, rectShade(self));
 }
 
 fn shiftTexel(coord: i32, shift: u4) i32 {
@@ -1237,14 +1285,24 @@ fn gameCoord(coord: i32, mask: u4, mirror: bool, clamp_edge: bool, lo: u12, hi: 
         return wrapped;
     }
     var c = coord;
-    if (c < 0) c = start;
+    // A tile origin above zero leaves edge samples below the tile. Dropping them opens black gaps, as on OoT's night sky.
+    if (c < start) c = start;
     if (end > start and c > end) c = end;
     return c;
 }
 
+/// Tile-space index. The RDP subtracts SL/TL before clamp and mask, so a masked tile whose origin is not zero still lands in TMEM.
+fn tileIndex(coord: i32, lo: u12, hi: u12, mask: u4, mirror: bool, clamp_edge: bool) ?i32 {
+    const start: i32 = @intCast(lo >> 2);
+    const end: i32 = @intCast(hi >> 2);
+    if (end < start) return null;
+    const span: u12 = @intCast((end - start) << 2);
+    return gameCoord(coord - start, mask, mirror, clamp_edge, 0, span);
+}
+
 fn gameTexel(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
-    const tt = gameCoord(t, tile.mask_t, tile.mirror_t, tile.clamp_t, tile.tl, tile.th) orelse return null;
-    const ss = gameCoord(s, tile.mask_s, tile.mirror_s, tile.clamp_s, tile.sl, tile.sh) orelse return null;
+    const tt = tileIndex(t, tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return null;
+    const ss = tileIndex(s, tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return null;
     return decodeTexel(self, tile, ss, tt);
 }
 
@@ -1260,10 +1318,13 @@ fn paintTriangle(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void
     if (cycle != 0 or op & 2 == 0 or op & 1 != 0) return;
     if (!self.color_set) return;
     if (self.color_format != 0 or self.color_size != 2) return error.Refused;
-    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1 or (self.modes & 1) == 1) return error.Refused;
     const header = words[0];
     const tile = self.tiles[@as(u3, @truncate(header >> 48))];
-    if (!plain(tile)) return error.Refused;
+    // Perspective, a combiner tile, or alpha compare is outside the plain 16-bit fixture path.
+    if (((self.modes >> 51) & 1) == 1 or ((self.modes >> 47) & 1) == 1 or (self.modes & 1) == 1 or !plain(tile)) {
+        paintGame(self, op, words, rdram);
+        return;
+    }
     const tex_at: usize = 4;
     if (words.len < tex_at + 6) return error.Short;
     const yh = fixed14(header, 32);
@@ -1401,8 +1462,9 @@ fn primitive(self: *Rdp, word: u64, rdram: []u8) Error!void {
     const src = rectColor(self) orelse return;
     const bounds = covered(word) orelse return;
     if (!try fits(self, bounds, 2, rdram.len)) return error.Refused;
-    // Image-read without an XLU/force mux still half-blends, matching the older pin.
-    const use_half = (self.modes & (1 << 6)) != 0 and !blendUsesAlpha(self.modes);
+    // Image-read fades blend with the stored pixel by the rectangle alpha. A fixed half
+    // blend leaves OoT's night fade at half brightness after the overlay alpha has fallen.
+    const image_read = (self.modes & (1 << 6)) != 0;
     var y = bounds.uly;
     while (y <= bounds.lry) : (y += 1) {
         var x = bounds.ulx;
@@ -1410,7 +1472,9 @@ fn primitive(self: *Rdp, word: u64, rdram: []u8) Error!void {
             if (!inside(self, x, y)) continue;
             if (!nearer(self, x, y, rdram)) continue;
             const at = dest(self, x, y, 2, rdram.len).?;
-            if (use_half) {
+            if (image_read and blendUsesAlpha(self.modes)) {
+                writeRgb(self.modes, src, rdram, at, false);
+            } else if (image_read) {
                 const color = halfBlend(src.r, src.g, src.b, std.mem.readInt(u16, rdram[at..][0..2], .big));
                 std.mem.writeInt(u16, rdram[at..][0..2], color, .big);
             } else if (blendUsesAlpha(self.modes)) {
@@ -1490,19 +1554,17 @@ fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const dtdy: u16 = @truncate(second);
     // Copy-mode lists use 0x1000 (4 texels/clock = 1 texel/pixel here) and inclusive edges.
     // One-cycle lists use 0x400 (1.0 in s5.10) and exclusive right/bottom edges — Paper Mario sprites.
-    // Other s5.10 rates in 1-cycle (scaled paper characters) go through the general sampler.
+    // Other s5.10 rates, including a negative dtdy, go through the general sampler in 1-cycle and 2-cycle.
     const cycle: u2 = @truncate(self.modes >> 52);
     const unit_step = dsdx == 0x400;
-    const s_step: i32 = if (dsdx == 0x1000 or unit_step)
-        1
-    else if (dsdx == 0x2000 and self.color_size == 2 and tile.format == 0)
-        2
-    else if (cycle == 1)
-        return maskedRect(self, op, words, rdram)
-    else
+    if (dsdx != 0x1000 and !unit_step and !(dsdx == 0x2000 and self.color_size == 2 and tile.format == 0)) {
+        if (cycle == 0 or cycle == 1) return maskedRect(self, op, words, rdram);
         return error.Refused;
+    }
+    const s_step: i32 = if (dsdx == 0x2000 and self.color_size == 2 and tile.format == 0) 2 else 1;
     if (dtdy != 0x0400) {
-        if (cycle == 1) return maskedRect(self, op, words, rdram);
+        // Cycle type 0 is 1-cycle. Excitebike flips HUD and title tiles with dtdy 0xFC00 (-1.0).
+        if (cycle == 0 or cycle == 1) return maskedRect(self, op, words, rdram);
         return error.Refused;
     }
     if ((s_raw & 0x801F) != 0 or (t_raw & 0x801F) != 0) return error.Refused;
@@ -1535,7 +1597,8 @@ fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
             if (!inside(self, x, y)) continue;
             if (!nearer(self, x, y, rdram)) continue;
             const texel = taken(self, tile, texelS(flip, s0, x, y, bounds, s_step), texelT(flip, t0, x, y, bounds)) orelse return error.Refused;
-            const rgb = rectPixel(self, texel);
+            // Copy mode ignores the combiner and writes the texel.
+            const rgb = if (@as(u2, @truncate(self.modes >> 52)) == 2) texel else rectPixel(self, texel);
             if (rejectsClear(self.modes, rgb.a, has_alpha)) continue;
             const at = dest(self, x, y, bpp, rdram.len).?;
             writeRgb(self.modes, rgb, rdram, at, wide);
@@ -1557,7 +1620,9 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const flip = op == 0x25;
     var bounds = covered(words[0]) orelse return;
     // One-cycle lists use exclusive edges (any s5.10 step). Copy mode stays inclusive.
-    if (@as(u2, @truncate(self.modes >> 52)) == 1 or dsdx == 0x400) {
+    // Cycle type 0 is 1-cycle; type 1 is 2-cycle. Both use exclusive rectangle edges.
+    const cycle: u2 = @truncate(self.modes >> 52);
+    if (cycle == 0 or cycle == 1 or dsdx == 0x400) {
         if (bounds.lrx <= bounds.ulx or bounds.lry <= bounds.uly) return;
         bounds.lrx -= 1;
         bounds.lry -= 1;
@@ -1579,7 +1644,8 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
             const s_coord = shiftTexel(((s_raw << 5) + across * s_pix) >> 10, tile.shift_s);
             const t_coord = shiftTexel(((t_raw << 5) + down * dtdy) >> 10, tile.shift_t);
             const texel = gameTexel(self, tile, s_coord, t_coord) orelse continue;
-            const rgb = rectPixel(self, texel);
+            // Copy mode ignores the combiner and writes the texel.
+            const rgb = if (cycle == 2) texel else rectPixel(self, texel);
             if (rejectsClear(self.modes, rgb.a, has_alpha)) continue;
             const at = dest(self, x, y, bpp, rdram.len) orelse continue;
             writeRgb(self.modes, rgb, rdram, at, wide);
@@ -1593,9 +1659,9 @@ fn sext16(value: u16) i32 {
 }
 
 fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
-    // Copy rectangles have no mask in this path; gameCoord still forces clamp when mask is 0.
-    const ss = gameCoord(s, 0, false, tile.clamp_s, tile.sl, tile.sh) orelse return null;
-    const tt = gameCoord(t, 0, false, tile.clamp_t, tile.tl, tile.th) orelse return null;
+    // Copy rectangles have no mask in this path; tileIndex still forces clamp when mask is 0.
+    const ss = tileIndex(s, tile.sl, tile.sh, 0, false, tile.clamp_s) orelse return null;
+    const tt = tileIndex(t, tile.tl, tile.th, 0, false, tile.clamp_t) orelse return null;
     return decodeTexel(self, tile, ss, tt);
 }
 
@@ -1626,7 +1692,8 @@ fn decodeTexel(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
     if (tile.format == 4 and tile.size == 1) {
         const at = byteAt(tile, ss, tt) orelse return null;
         const value = self.tmem[at];
-        return .{ .r = value, .g = value, .b = value, .a = 0 };
+        // Intensity is also the alpha. A force-blended I8 glyph otherwise keeps the pixel behind it.
+        return .{ .r = value, .g = value, .b = value, .a = value };
     }
     if (tile.format == 4 and tile.size == 0) {
         if (ss < 0) return null;
@@ -1634,7 +1701,7 @@ fn decodeTexel(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
         const byte = self.tmem[at];
         const nib: u8 = if (@mod(ss, 2) == 0) byte >> 4 else byte & 0xF;
         const value = nib << 4 | nib;
-        return .{ .r = value, .g = value, .b = value, .a = 0 };
+        return .{ .r = value, .g = value, .b = value, .a = value };
     }
     if (tile.format == 1) return null;
     if (tile.format == 0 and tile.size == 3) {
@@ -1776,8 +1843,24 @@ fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
         const from: usize = @intCast(start);
         const to: usize = @intCast(origin);
         const len: usize = @intCast(nbytes);
+        const index: u3 = @truncate(word >> 24);
+        if (bpp == 4 and split32Line(tile.size, tile.line, self.tex_width)) {
+            var texel: u32 = 0;
+            while (texel < count) : (texel += 1) {
+                const halves = split32(tile, @intCast(texel), 0) orelse return error.Refused;
+                const src = from + texel * 4;
+                if (src + 4 > rdram.len) return error.Refused;
+                self.tmem[halves.rg] = rdram[src];
+                self.tmem[halves.rg + 1] = rdram[src + 1];
+                self.tmem[halves.ba] = rdram[src + 2];
+                self.tmem[halves.ba + 1] = rdram[src + 3];
+            }
+            self.tiles[index].packed16 = true;
+            self.tiles[index].block = false;
+            return;
+        }
         @memcpy(self.tmem[to..][0..len], rdram[from..][0..len]);
-        self.tiles[@as(u3, @truncate(word >> 24))].block = false;
+        self.tiles[index].block = false;
         return;
     }
     if (nbytes % 8 != 0) return error.Refused;
@@ -1852,7 +1935,10 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const row_texels: u32 = @intCast(sh - sl + 1);
     const rows: u32 = @intCast(th - tl + 1);
     if (rows > 2048 or row_texels > 2048) return error.Refused;
-    if (tile.packed16 and bpp == 4) return loadSplit(self, tile, sl, tl, sh, th, rdram);
+    // The tile may have been set while the image width was still the previous texture. Split from the width being loaded.
+    const split = bpp == 4 and split32Line(tile.size, tile.line, self.tex_width);
+    self.tiles[index].packed16 = split;
+    if (split) return loadSplit(self, tile, sl, tl, sh, th, rdram);
     if (rows > 1 and (tile.line == 0 or @as(u32, tile.line) * 8 < row_texels * bpp)) return error.Refused;
     var t = tl;
     while (t <= th) : (t += 1) {
@@ -2334,6 +2420,29 @@ test "a copy rectangle is presented" {
     try expectPixel(row[3], 255, 255, 255, 255);
     try expectPixel(row[4], 0, 0, 0, 0);
 
+    // Copy mode ignores the combiner. Super Mario 64 title letters set a combine word and still expect the glyph texel.
+    var copy_comb = try fresh();
+    defer copy_comb.deinit();
+    for (texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, copy_comb.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    try runList(&copy_comb, 0, &.{
+        0x2F20000000000000,
+        0x2D0000000001C004,
+        0x3F10000700001000,
+        0x3D10000300000800,
+        0x3510020000000000,
+        0x3300000000003000,
+        combine_env,
+        0xFB00000000FF00FF,
+        0x2400C00000000000,
+        0x0000000010000400,
+    });
+    var comb_row: [8]vi_mod.Rgba = undefined;
+    try show(&copy_comb, 0x1000, 8, 1, false, &comb_row);
+    try expectPixel(comb_row[0], 255, 0, 0, 0);
+    try expectPixel(comb_row[1], 0, 255, 0, 0);
+
     const block = [_]u16{ 0xF800, 0x07C0, 0x003E, 0xFFFF };
     var square_run = try fresh();
     defer square_run.deinit();
@@ -2518,6 +2627,30 @@ test "a one-cycle texture rectangle is presented" {
     try expectPixel(fine_row[1], 0, 255, 0, 0);
     try expectPixel(fine_row[2], 0, 0, 255, 0);
     try expectPixel(fine_row[3], 255, 255, 255, 255);
+
+    // Cycle type 0 with dtdy -1.0 walks the tile upward. Excitebike title and HUD tiles use that step.
+    var flip_fb = try fresh();
+    defer flip_fb.deinit();
+    const flip_texels = [_]u16{ 0xF800, 0x07C0, 0x003E, 0xFFFF };
+    for (flip_texels, 0..) |texel, index| {
+        std.mem.writeInt(u16, flip_fb.rdram[0x800 + index * 2 ..][0..2], texel, .big);
+    }
+    try runList(&flip_fb, 0, &.{
+        0x2F00000000000000,
+        0x2D00000000004008,
+        0x3F10000100001000,
+        0x3D10000100000800,
+        0x3510020000000000,
+        0x3400000000004004,
+        0x2400800800000000,
+        0x000000200400FC00,
+    });
+    var flip_px: [4]vi_mod.Rgba = undefined;
+    try show(&flip_fb, 0x1000, 2, 2, false, &flip_px);
+    try expectPixel(flip_px[0], 0, 0, 255, 0);
+    try expectPixel(flip_px[1], 255, 255, 255, 255);
+    try expectPixel(flip_px[2], 255, 0, 0, 0);
+    try expectPixel(flip_px[3], 0, 255, 0, 0);
 }
 
 test "a wide perspective divide matches the full product" {
@@ -2554,6 +2687,15 @@ test "a clamped mask stays on the tile" {
     try std.testing.expectEqual(@as(?i32, 31), gameCoord(100, 5, true, true, 0, wide));
     // Mirror without clamp still wraps inside the mask period.
     try std.testing.expectEqual(@as(?i32, 23), gameCoord(40, 5, true, false, 0, wide));
+}
+
+test "a masked tile subtracts its origin before wrapping" {
+    // SL 5 texels, mask 5. Absolute wrap of s=4 is 4, and 4-5 misses TMEM. Tile space wraps -1 to 31.
+    const sl: u12 = 5 << 2;
+    const sh: u12 = 36 << 2;
+    try std.testing.expectEqual(@as(?i32, 31), tileIndex(4, sl, sh, 5, false, false));
+    try std.testing.expectEqual(@as(?i32, 0), tileIndex(5, sl, sh, 5, false, false));
+    try std.testing.expectEqual(@as(?i32, 3), tileIndex(40, sl, sh, 5, false, false));
 }
 
 test "clamp repeats the edge texel" {
@@ -3039,8 +3181,8 @@ test "eight-bit intensity expands to the byte" {
     var row: [3]vi_mod.Rgba = undefined;
     try show(&m, 0x1000, 3, 1, true, &row);
     try expectPixel(row[0], 0, 0, 0, 0);
-    try expectPixel(row[1], 128, 128, 128, 0);
-    try expectPixel(row[2], 255, 255, 255, 0);
+    try expectPixel(row[1], 128, 128, 128, 128);
+    try expectPixel(row[2], 255, 255, 255, 255);
 }
 
 test "a four-bit intensity byte splits into white and black" {
@@ -3060,7 +3202,7 @@ test "a four-bit intensity byte splits into white and black" {
     });
     var row: [2]vi_mod.Rgba = undefined;
     try show(&m, 0x1000, 2, 1, true, &row);
-    try expectPixel(row[0], 255, 255, 255, 0);
+    try expectPixel(row[0], 255, 255, 255, 255);
     try expectPixel(row[1], 0, 0, 0, 0);
 }
 
@@ -3158,23 +3300,39 @@ test "environment green replaces the rectangle and primitive red still matches" 
     for (pixels) |pixel| try expectPixel(pixel, 255, 0, 0, 0);
 }
 
+test "alpha mux 6 multiplies by the primitive lod fraction" {
+    var machine = Rdp{ .allocator = std.testing.allocator };
+    machine.combine_set = true;
+    machine.modes = @as(u64, 1) << 52;
+    machine.prim_lod = 0;
+    // Cycle 0 alpha is zero. Cycle 1 is texel-1 alpha times the primitive LOD fraction.
+    machine.combine = (@as(u64, 0xFC) << 56) | (@as(u64, 7) << 44) | (@as(u64, 7) << 41) | (@as(u64, 7) << 12) | (@as(u64, 7) << 9) | (@as(u64, 2) << 21) | (@as(u64, 6) << 18) | (@as(u64, 7) << 3);
+    const texel = Rgb{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    const texel1 = Rgb{ .r = 20, .g = 30, .b = 40, .a = 255 };
+    const shade = Rgb{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    try std.testing.expectEqual(@as(u8, 0), mixedColor(&machine, texel, texel1, shade).a);
+    machine.prim_lod = 128;
+    const faded = mixedColor(&machine, texel, texel1, shade).a;
+    try std.testing.expect(faded > 120 and faded < 136);
+}
+
 test "one cycle multiplies the texel by the shade and shade alone ignores it" {
     var machine = Rdp{ .allocator = std.testing.allocator };
     machine.combine_set = true;
     const texel = Rgb{ .r = 255, .g = 0, .b = 0, .a = 255 };
     const shade = Rgb{ .r = 128, .g = 0, .b = 0, .a = 255 };
     machine.combine = (@as(u64, 0xFC) << 56) | (@as(u64, 1) << 37) | (@as(u64, 4) << 32) | (@as(u64, 15) << 24) | (@as(u64, 7) << 6);
-    const mixed = mixedColor(&machine, texel, shade);
+    const mixed = mixedColor(&machine, texel, texel, shade);
     try std.testing.expectEqual(@as(u8, 127), mixed.r);
     try std.testing.expectEqual(@as(u8, 0), mixed.g);
     machine.combine = (@as(u64, 0xFC) << 56) | (@as(u64, 15) << 37) | (@as(u64, 31) << 32) | (@as(u64, 15) << 24) | (@as(u64, 4) << 6);
     const blue = Rgb{ .r = 0, .g = 0, .b = 255, .a = 255 };
-    const alone = mixedColor(&machine, texel, blue);
+    const alone = mixedColor(&machine, texel, texel, blue);
     try std.testing.expectEqual(@as(u8, 0), alone.r);
     try std.testing.expectEqual(@as(u8, 255), alone.b);
     machine.combine = combine_env;
     machine.env_g = 255;
-    const green = mixedColor(&machine, texel, shade);
+    const green = mixedColor(&machine, texel, texel, shade);
     try std.testing.expectEqual(@as(u8, 0), green.r);
     try std.testing.expectEqual(@as(u8, 255), green.g);
 }
@@ -3265,11 +3423,11 @@ test "shade alpha keeps the texel instead of black" {
     m.rdp.combine = (@as(u64, 1) << 37) | (@as(u64, 11) << 32) | (@as(u64, 15) << 24) | (@as(u64, 7) << 6);
     const red = Rgb{ .r = 200, .g = 10, .b = 20, .a = 255 };
     const lit = Rgb{ .r = 255, .g = 255, .b = 255, .a = 255 };
-    const kept = mixedColor(&m.rdp, red, lit);
+    const kept = mixedColor(&m.rdp, red, red, lit);
     try std.testing.expect(kept.r > 190);
     try std.testing.expect(kept.g < 20);
     const unlit = Rgb{ .r = 255, .g = 255, .b = 255, .a = 0 };
-    const blank = mixedColor(&m.rdp, red, unlit);
+    const blank = mixedColor(&m.rdp, red, red, unlit);
     try std.testing.expectEqual(@as(u8, 0), blank.r);
 }
 
@@ -3363,6 +3521,32 @@ test "a half-alpha texel blends with the pixel behind it" {
     var pixel: [1]vi_mod.Rgba = undefined;
     try show(&m, 0x1000, 1, 1, true, &pixel);
     try expectPixel(pixel[0], 128, 255, 128, 128);
+}
+
+test "a 32-bit load splits after the tile was set on the previous image width" {
+    var m = try fresh();
+    defer m.deinit();
+    // Four RGBA32 texels. Line 1 holds four 16-bit halves, which is this image width.
+    const texels = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03, 0x04 };
+    @memcpy(m.rdram[0x800..][0..texels.len], &texels);
+    m.rdp.tex_width = 1;
+    storeTile(&m.rdp, 0x3518020000000000);
+    try std.testing.expect(m.rdp.tiles[0].packed16);
+    m.rdp.tex_set = true;
+    m.rdp.tex_format = 0;
+    m.rdp.tex_size = 3;
+    m.rdp.tex_width = 4;
+    m.rdp.tex_addr = 0x800;
+    // Load tile s 0..3, t 0. Corners are 10.2.
+    try loadTile(&m.rdp, 0x340000000000C000, m.rdram);
+    try std.testing.expect(m.rdp.tiles[0].packed16);
+    const last = decodeTexel(&m.rdp, m.rdp.tiles[0], 3, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 0x01), last.r);
+    try std.testing.expectEqual(@as(u8, 0x02), last.g);
+    try std.testing.expectEqual(@as(u8, 0x03), last.b);
+    try std.testing.expectEqual(@as(u8, 0x04), last.a);
+    try std.testing.expectEqual(@as(u8, 0x01), m.rdp.tmem[6]);
+    try std.testing.expectEqual(@as(u8, 0x03), m.rdp.tmem[0x800 + 6]);
 }
 
 test "load tile copies an intensity-alpha byte" {

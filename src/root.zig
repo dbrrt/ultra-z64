@@ -13,6 +13,7 @@ pub const ai = @import("audio/ai.zig");
 pub const save = @import("cart/save.zig");
 pub const pi = @import("bus/pi.zig");
 pub const si = @import("bus/si.zig");
+pub const mempak = @import("bus/mempak.zig");
 pub const vi = @import("video/vi.zig");
 pub const mi = @import("bus/mi.zig");
 pub const run = @import("machine/run.zig");
@@ -46,6 +47,7 @@ test {
     _ = save;
     _ = pi;
     _ = si;
+    _ = mempak;
     _ = vi;
     _ = mi;
     _ = run;

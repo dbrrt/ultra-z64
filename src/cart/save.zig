@@ -4,6 +4,7 @@ const std = @import("std");
 
 pub const header_at: usize = 0x18;
 pub const eeprom_len: usize = 512;
+pub const eeprom16_len: usize = 2048;
 pub const sram_len: usize = 32768;
 pub const flash_len: usize = 131072;
 pub const sram_base: u32 = 0x08000000;
@@ -11,7 +12,7 @@ pub const flash_base: u32 = 0x08000000;
 pub const flash_cmd: u32 = 0x08010000;
 pub const status_word: u32 = 0x11118001;
 
-pub const Kind = enum { none, eeprom, sram, flash };
+pub const Kind = enum { none, eeprom, sram, flash, eeprom16 };
 
 pub const Load = union(enum) { miss, value: u64, unmapped };
 pub const Store = enum { miss, ok, unmapped };
@@ -31,10 +32,38 @@ pub fn resolve(kind: u8) error{UnknownKind}!Kind {
     };
 }
 
+/// Save kind from the header byte, or a known commercial cart code when the header is blank.
+pub fn guess(cart: []const u8) Kind {
+    const from_header = headerByte(cart);
+    if (from_header != 0) return resolve(from_header) catch .none;
+    if (cart.len < 0x3F) return .none;
+    const code = cart[0x3B..][0..4];
+    // Retail carts leave header byte 0x18 unused; map known codes.
+    // Paper Mario — FlashRAM.
+    if (std.mem.eql(u8, code, "NMQE") or std.mem.eql(u8, code, "NMQP") or std.mem.eql(u8, code, "NMQJ")) return .flash;
+    // Ocarina of Time — 32 KiB SRAM. Without it, SI still answers EEPROM for kind.none
+    // (SM64 home path) and OoT takes the wrong save path then softlocks after the N.
+    if (std.mem.eql(u8, code, "NZLE") or std.mem.eql(u8, code, "NZLP") or std.mem.eql(u8, code, "NZLJ") or
+        std.mem.eql(u8, code, "CZLE") or std.mem.eql(u8, code, "CZLP") or std.mem.eql(u8, code, "CZLJ")) return .sram;
+    // Excitebike 64 — 16 Kbit EEPROM. A 4 Kbit identify leaves the game in the post-logo hang.
+    if (std.mem.eql(u8, code, "NMXE") or std.mem.eql(u8, code, "NMXP") or std.mem.eql(u8, code, "NMXJ")) return .eeprom16;
+    return .none;
+}
+
+pub fn kindByte(kind: Kind) u8 {
+    return switch (kind) {
+        .none => 0,
+        .eeprom, .eeprom16 => 1,
+        .sram => 2,
+        .flash => 3,
+    };
+}
+
 pub fn sizeOf(kind: Kind) usize {
     return switch (kind) {
         .none => 0,
         .eeprom => eeprom_len,
+        .eeprom16 => eeprom16_len,
         .sram => sram_len,
         .flash => flash_len,
     };
@@ -53,7 +82,7 @@ pub const Save = struct {
 
     pub fn load(self: *const Save, physical: u32, width: u32) Load {
         return switch (self.kind) {
-            .none, .eeprom => .miss,
+            .none, .eeprom, .eeprom16 => .miss,
             .sram => self.loadBytes(physical, width, sram_base, sram_len),
             .flash => self.loadFlash(physical, width),
         };
@@ -61,7 +90,7 @@ pub const Save = struct {
 
     pub fn store(self: *Save, physical: u32, width: u32, value: u64) Store {
         return switch (self.kind) {
-            .none, .eeprom => .miss,
+            .none, .eeprom, .eeprom16 => .miss,
             .sram => self.storeSram(physical, width, value),
             .flash => self.storeFlash(physical, width, value),
         };
@@ -71,12 +100,15 @@ pub const Save = struct {
         if (index + 1 >= ram.len) return;
         const held: []u8 = if (self.kind == .eeprom and self.bytes.len == eeprom_len)
             self.bytes
+        else if (self.kind == .eeprom16 and self.bytes.len == eeprom16_len)
+            self.bytes
         else if (self.kind == .none)
             &self.scratch
         else {
             ram[index + 1] |= 0x40;
             return;
         };
+        const blocks = held.len / 8;
         const send: usize = ram[index];
         const receive: usize = ram[index + 1];
         const command_at = index + 2;
@@ -92,7 +124,7 @@ pub const Save = struct {
                     return;
                 }
                 const block: usize = ram[command_at + 1];
-                if (block >= 64) {
+                if (block >= blocks) {
                     ram[index + 1] |= 0x40;
                     return;
                 }
@@ -105,7 +137,7 @@ pub const Save = struct {
                     return;
                 }
                 const block: usize = ram[command_at + 1];
-                if (block >= 64) {
+                if (block >= blocks) {
                     ram[index + 1] |= 0x40;
                     return;
                 }
@@ -237,6 +269,22 @@ fn writeBe(bytes: []u8, value: u64) void {
     }
 }
 
+test "guess reads Paper Mario as Flash and OoT as SRAM" {
+    var cart: [0x40]u8 = @splat(0);
+    @memcpy(cart[0x3B..][0..4], "NMQE");
+    try std.testing.expectEqual(Kind.flash, guess(&cart));
+    @memcpy(cart[0x3B..][0..4], "NZLP");
+    try std.testing.expectEqual(Kind.sram, guess(&cart));
+    @memcpy(cart[0x3B..][0..4], "NMXP");
+    try std.testing.expectEqual(Kind.eeprom16, guess(&cart));
+    try std.testing.expectEqual(@as(usize, eeprom16_len), sizeOf(.eeprom16));
+    cart[header_at] = 2;
+    try std.testing.expectEqual(Kind.sram, guess(&cart));
+    @memset(cart[0x3B..][0..4], 0);
+    cart[header_at] = 0;
+    try std.testing.expectEqual(Kind.none, guess(&cart));
+}
+
 test "an EEPROM block reads back and block 64 changes nothing" {
     var bytes: [eeprom_len]u8 = @splat(0x11);
     var save = Save{ .kind = .eeprom, .bytes = &bytes };
@@ -272,6 +320,30 @@ test "an EEPROM block reads back and block 64 changes nothing" {
     save.eepromCommand(&ram, 0);
     try std.testing.expect(ram[1] & 0x40 != 0);
     try std.testing.expectEqual(before, bytes[0]);
+}
+
+test "a 16K EEPROM block past 64 reads back" {
+    var bytes: [eeprom16_len]u8 = @splat(0x11);
+    var save = Save{ .kind = .eeprom16, .bytes = &bytes };
+    var ram: [64]u8 = @splat(0);
+    ram[0] = 10;
+    ram[1] = 1;
+    ram[2] = 0x05;
+    ram[3] = 64;
+    ram[4] = 0x5A;
+    ram[13] = 0xFE;
+    save.eepromCommand(&ram, 0);
+    try std.testing.expectEqual(@as(u8, 0x5A), bytes[64 * 8]);
+    try std.testing.expectEqual(@as(u8, 0), ram[12]);
+
+    @memset(ram[0..], 0);
+    ram[0] = 2;
+    ram[1] = 8;
+    ram[2] = 0x04;
+    ram[3] = 64;
+    save.eepromCommand(&ram, 0);
+    try std.testing.expectEqual(@as(u8, 0x5A), ram[4]);
+    try std.testing.expect(ram[1] & 0x40 == 0);
 }
 
 test "a Flash page program reads back and a page past the end copies nothing" {

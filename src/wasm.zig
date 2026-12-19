@@ -238,12 +238,10 @@ fn close() void {
 }
 
 fn applyPad(live: *Session) void {
-    live.machine.si.ports[0] = .{
-        .present = true,
-        .buttons = live.buttons,
-        .x = live.x,
-        .y = live.y,
-    };
+    live.machine.si.ports[0].present = true;
+    live.machine.si.ports[0].buttons = live.buttons;
+    live.machine.si.ports[0].x = live.x;
+    live.machine.si.ports[0].y = live.y;
 }
 
 fn capture(live: *Session) bool {

@@ -18,6 +18,8 @@ fn linkWindow(mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // A Debug interpreter is several times slower than the cartridge. Play builds default to ReleaseFast.
+    const play_optimize: std.builtin.Optimize = if (optimize == .debug and !b.user_input_options.contains("optimize")) .fast else optimize;
 
     const mod = b.addModule("ultra64", .{
         .root_source_file = b.path("src/root.zig"),
@@ -30,14 +32,24 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const play_lib = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = play_optimize,
+    });
+    const play_logos = b.createModule(.{
+        .root_source_file = b.path("assets/logos.zig"),
+        .target = target,
+        .optimize = play_optimize,
+    });
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/cli.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = play_optimize,
     });
-    exe_mod.addImport("ultra64", mod);
+    exe_mod.addImport("ultra64", play_lib);
     linkWindow(exe_mod, target);
-    exe_mod.addImport("logos", logos);
+    exe_mod.addImport("logos", play_logos);
     const exe = b.addExecutable(.{ .name = "ultra64", .root_module = exe_mod });
     b.installArtifact(exe);
 

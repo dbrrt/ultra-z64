@@ -34,12 +34,20 @@ const Session = struct {
     menu_on: bool = false,
     latched: bool = false,
     escape_was: bool = false,
+    /// When the frame on screen has had its time, in microseconds.
+    due: i64 = 0,
 };
 
 var session: Session = .{};
 var rom_ready: bool = false;
 var rom_path: [1024]u8 = undefined;
 var rom_len: usize = 0;
+var period_us: i64 = 1_000_000 / 60;
+
+const timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
+extern "c" fn clock_gettime(clk_id: c_int, tp: *timespec) c_int;
+/// Darwin CLOCK_MONOTONIC.
+const clock_monotonic: c_int = 6;
 
 const menu_bar: f64 = 20;
 
@@ -56,6 +64,11 @@ pub fn takeRom() ?[]const u8 {
 
 pub fn keyDown(code: u16) bool {
     return CGEventSourceKeyState(1, code);
+}
+
+/// Frames a second the cartridge presents. `pump` holds each frame that long.
+pub fn setRate(hz: u32) void {
+    period_us = @divTrunc(1_000_000, @as(i64, @max(hz, 1)));
 }
 
 /// Copy one framebuffer into the view and draw it. The bitmap stays at the framebuffer size, and the view scales it.
@@ -130,6 +143,7 @@ fn openShell(win_w: u32, win_h: u32) error{Failed}!void {
     defer drain(held);
     const app = msg0(class("NSApplication"), "sharedApplication") orelse return error.Failed;
     _ = msg1u64(app, "setActivationPolicy:", 0);
+    installAppIcon(app);
     const picture = NSRect{ .x = 0, .y = 0, .width = @floatFromInt(win_w), .height = @floatFromInt(win_h) };
     const window = msgRectMask(msg0(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", picture, 15, 2, 0) orelse return error.Failed;
     _ = msg1u8(window, "setReleasedWhenClosed:", 0);
@@ -336,6 +350,18 @@ const about_logo_dark = logos.dark;
 const about_logo_w: f64 = 951;
 const about_logo_h: f64 = 964;
 
+/// Dock and Cmd-Tab icon. The PNG is the Z mark on a gray square.
+fn installAppIcon(app: Id) void {
+    const image = appIconImage() orelse return;
+    _ = msg1(app, "setApplicationIconImage:", image);
+    _ = msg0(image, "release");
+}
+
+fn appIconImage() ?Id {
+    const data = msgBytes(class("NSData"), "dataWithBytes:length:", logos.icon.ptr, logos.icon.len) orelse return null;
+    return msg1(msg0(class("NSImage"), "alloc"), "initWithData:", data);
+}
+
 fn onAbout(_: Id, _: Sel, _: Id) callconv(.c) void {
     const held = autorelease();
     defer drain(held);
@@ -346,7 +372,8 @@ fn onAbout(_: Id, _: Sel, _: Id) callconv(.c) void {
     _ = msg1(alert, "setMessageText:", title);
     _ = msg1(alert, "setInformativeText:", body);
     _ = msg1u64(alert, "setAlertStyle:", 1);
-    if (aboutImage(64)) |icon| {
+    if (appIconImage()) |icon| {
+        setImageSize(icon, 64, 64);
         _ = msg1(alert, "setIcon:", icon);
         _ = msg0(icon, "release");
     }
@@ -442,6 +469,7 @@ pub fn open(bmp: []u8, width: u32, height: u32) error{Failed}!void {
     defer drain(held);
     const app = msg0(class("NSApplication"), "sharedApplication") orelse return error.Failed;
     _ = msg1u64(app, "setActivationPolicy:", 0);
+    installAppIcon(app);
     const frame = NSRect{ .x = 0, .y = 0, .width = @floatFromInt(width), .height = @floatFromInt(height) };
     const window = msgRectMask(msg0(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", frame, 15, 2, 0) orelse return error.Failed;
     _ = msg1u8(window, "setReleasedWhenClosed:", 0);
@@ -476,16 +504,41 @@ fn drawNow() void {
 }
 
 pub fn pump() bool {
-    return pumpFor(0);
+    if (session.window == null) return false;
+    drainEvents();
+    pace();
+    syncMenu();
+    return msgBool(session.window, "isVisible") != 0;
 }
 
 pub fn pumpFor(seconds: f64) bool {
     if (session.window == null) return false;
+    session.due = 0;
     // Let the window server enqueue the click, then deliver it. The close button hides the window.
     _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 1);
     drainEvents();
     syncMenu();
     return msgBool(session.window, "isVisible") != 0;
+}
+
+fn nowUs() i64 {
+    var ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(clock_monotonic, &ts);
+    return ts.tv_sec * 1_000_000 + @divTrunc(ts.tv_nsec, 1000);
+}
+
+/// Hold the frame until its time is up. A cartridge that runs slow is never held, and one that fell far behind starts a new schedule.
+fn pace() void {
+    const now = nowUs();
+    if (session.due == 0 or now - session.due > 4 * period_us) session.due = now;
+    session.due += period_us;
+    while (session.window != null and msgBool(session.window, "isVisible") != 0) {
+        const left = session.due - nowUs();
+        if (left <= 0) return;
+        const seconds = @as(f64, @floatFromInt(left)) / 1_000_000.0;
+        _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, @min(seconds, 0.05), 1);
+        drainEvents();
+    }
 }
 
 const NSPoint = extern struct { x: f64, y: f64 };
@@ -553,6 +606,7 @@ fn drain(pool: Id) void {
 pub fn show(bmp: []u8, width: u32, height: u32) error{Failed}!void {
     const app = msg0(class("NSApplication"), "sharedApplication") orelse return error.Failed;
     _ = msg1u64(app, "setActivationPolicy:", 0);
+    installAppIcon(app);
 
     const frame = NSRect{ .x = 0, .y = 0, .width = @floatFromInt(width), .height = @floatFromInt(height) };
     const window = msgRectMask(msg0(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", frame, 15, 2, 0) orelse return error.Failed;
