@@ -347,10 +347,10 @@ fn onController(_: Id, _: Sel, _: Id) callconv(.c) void {
 const logos = @import("logos");
 const about_logo_light = logos.light;
 const about_logo_dark = logos.dark;
-const about_logo_w: f64 = 951;
-const about_logo_h: f64 = 964;
+const about_logo_w: f64 = 989;
+const about_logo_h: f64 = 204;
 
-/// Dock and Cmd-Tab icon. The PNG is the Z mark on a gray square.
+/// Dock and Cmd-Tab icon. The PNG is the ULTRAZ64 wordmark on a black square.
 fn installAppIcon(app: Id) void {
     const image = appIconImage() orelse return;
     _ = msg1(app, "setApplicationIconImage:", image);
@@ -395,7 +395,7 @@ fn aboutImage(side: f64) ?Id {
 
 /// The lockup sits under the title. The icon well is too small for the wordmark.
 fn aboutLogo() ?Id {
-    const side: f64 = 200;
+    const side: f64 = 280;
     const height = side * about_logo_h / about_logo_w;
     const width: f64 = 280;
     const image = aboutImage(side) orelse return null;

@@ -1,8 +1,5 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo.svg">
-    <img src="assets/logo.svg" alt="ultra64" width="480">
-  </picture>
+  <img src="assets/logo.png" alt="ultra64" width="480">
 </h1>
 
 <p align="center">
