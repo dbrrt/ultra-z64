@@ -19,7 +19,10 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     // A Debug interpreter is several times slower than the cartridge. Play builds default to ReleaseFast.
-    const play_optimize: std.builtin.Optimize = if (optimize == .debug and !b.user_input_options.contains("optimize")) .fast else optimize;
+    // Zig 0.16 names the mode OptimizeMode with .Debug/.ReleaseFast; 0.17 uses Optimize with .debug/.fast.
+    const debug_play = if (comptime @hasField(@TypeOf(optimize), "debug")) optimize == .debug else optimize == .Debug;
+    const fast_play = if (comptime @hasField(@TypeOf(optimize), "fast")) .fast else .ReleaseFast;
+    const play_optimize = if (debug_play and !b.user_input_options.contains("optimize")) fast_play else optimize;
 
     const mod = b.addModule("ultra64", .{
         .root_source_file = b.path("src/root.zig"),
