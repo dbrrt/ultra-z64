@@ -147,7 +147,7 @@ fn openShell(win_w: u32, win_h: u32) error{Failed}!void {
     const picture = NSRect{ .x = 0, .y = 0, .width = @floatFromInt(win_w), .height = @floatFromInt(win_h) };
     const window = msgRectMask(msg0(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", picture, 15, 2, 0) orelse return error.Failed;
     _ = msg1u8(window, "setReleasedWhenClosed:", 0);
-    const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra64") orelse return error.Failed;
+    const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra-z64") orelse return error.Failed;
     _ = msg1(window, "setTitle:", title);
     const root = msgRect(msg0(class("NSView"), "alloc"), "initWithFrame:", picture) orelse return error.Failed;
     const view = msgRect(msg0(class("NSImageView"), "alloc"), "initWithFrame:", picture) orelse return error.Failed;
@@ -251,6 +251,9 @@ fn menuTarget() ?Id {
         _ = class_addMethod(cls, selector("openRom:"), @ptrCast(&onOpenRom), "v@:@");
         _ = class_addMethod(cls, selector("closeWindow:"), @ptrCast(&onClose), "v@:@");
         _ = class_addMethod(cls, selector("showAbout:"), @ptrCast(&onAbout), "v@:@");
+        _ = class_addMethod(cls, selector("aboutWhatsNew:"), @ptrCast(&onAboutWhatsNew), "v@:@");
+        _ = class_addMethod(cls, selector("aboutCopy:"), @ptrCast(&onAboutCopy), "v@:@");
+        _ = class_addMethod(cls, selector("windowWillClose:"), @ptrCast(&onAboutClosed), "v@:@");
         _ = class_addMethod(cls, selector("showAudio:"), @ptrCast(&onAudio), "v@:@");
         _ = class_addMethod(cls, selector("pickAudio:"), @ptrCast(&onPickAudio), "v@:@");
         _ = class_addMethod(cls, selector("showController:"), @ptrCast(&onController), "v@:@");
@@ -345,10 +348,19 @@ fn onController(_: Id, _: Sel, _: Id) callconv(.c) void {
 }
 
 const logos = @import("logos");
-const about_logo_light = logos.light;
-const about_logo_dark = logos.dark;
-const about_logo_w: f64 = 989;
-const about_logo_h: f64 = 204;
+
+/// Compact About panel, same stack as zestty: icon, name, version, link, copy.
+const about_w: f64 = 300;
+const about_h: f64 = 352;
+const about_pad: f64 = 24;
+const about_logo: f64 = 112;
+const about_logo_gap: f64 = 16;
+const about_title_h: f64 = 34;
+const about_btn_h: f64 = 36;
+const about_btn_gap: f64 = 16;
+const about_version = "0.0.0";
+const about_whats_new_url = "https://github.com/dbrrt/zig-ultra64";
+var about_panel: Id = null;
 
 /// Dock and Cmd-Tab icon. The PNG is the console character on an orange square.
 fn installAppIcon(app: Id) void {
@@ -365,68 +377,163 @@ fn appIconImage() ?Id {
 fn onAbout(_: Id, _: Sel, _: Id) callconv(.c) void {
     const held = autorelease();
     defer drain(held);
-    const alert = msg0(msg0(class("NSAlert"), "alloc"), "init") orelse return;
-    const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra64") orelse return;
-    const body = msgStr(class("NSString"), "stringWithUTF8String:", "A Nintendo 64 emulator in pure Zig.") orelse return;
-    const ok = msgStr(class("NSString"), "stringWithUTF8String:", "OK") orelse return;
-    _ = msg1(alert, "setMessageText:", title);
-    _ = msg1(alert, "setInformativeText:", body);
-    _ = msg1u64(alert, "setAlertStyle:", 1);
+    const app = msg0(class("NSApplication"), "sharedApplication") orelse return;
+    if (about_panel) |panel| {
+        _ = msg1u8(app, "activateIgnoringOtherApps:", 1);
+        _ = msg1(panel, "makeKeyAndOrderFront:", null);
+        return;
+    }
+    const frame = NSRect{ .x = 0, .y = 0, .width = about_w, .height = about_h };
+    const panel = msgRectMask(msg0(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", frame, 1 | 2, 2, 0) orelse return;
+    const empty = msgStr(class("NSString"), "stringWithUTF8String:", "") orelse {
+        _ = msg0(panel, "release");
+        return;
+    };
+    _ = msg1(panel, "setTitle:", empty);
+    _ = msg1u8(panel, "setReleasedWhenClosed:", 1);
+    if (menuTarget()) |target| _ = msg1(panel, "setDelegate:", target);
+    const content = msg0(panel, "contentView") orelse {
+        _ = msg0(panel, "release");
+        return;
+    };
+    const bounds = viewBounds(content);
+    const width = bounds.width;
+    const height = bounds.height;
+    const text_w = width - about_pad * 2;
+    const label = msg0(class("NSColor"), "labelColor");
+    const muted = msg0(class("NSColor"), "secondaryLabelColor");
+    var y: f64 = about_pad;
     if (appIconImage()) |icon| {
-        setImageSize(icon, 64, 64);
-        _ = msg1(alert, "setIcon:", icon);
+        setImageSize(icon, about_logo, about_logo);
+        const view = msgRect(msg0(class("NSImageView"), "alloc"), "initWithFrame:", .{
+            .x = (width - about_logo) / 2,
+            .y = aboutTop(height, y, about_logo),
+            .width = about_logo,
+            .height = about_logo,
+        });
+        if (view) |image_view| {
+            _ = msg1(image_view, "setImage:", icon);
+            _ = msg1u64(image_view, "setImageScaling:", 3);
+            _ = msg1u64(image_view, "setImageAlignment:", 0);
+            _ = msg1(content, "addSubview:", image_view);
+            _ = msg0(image_view, "release");
+        }
         _ = msg0(icon, "release");
     }
-    if (aboutLogo()) |host| {
-        _ = msg1(alert, "setAccessoryView:", host);
-        _ = msg0(host, "release");
+    y += about_logo + about_logo_gap;
+    aboutAddLabel(content, "ultra-z64", .{ .x = about_pad, .y = aboutTop(height, y, about_title_h), .width = text_w, .height = about_title_h }, 26, 0.4, label);
+    y += about_title_h + 2;
+    aboutAddLabel(content, "Version " ++ about_version, .{ .x = about_pad, .y = aboutTop(height, y, 18), .width = text_w, .height = 18 }, 13, 0.23, label);
+    y += 22;
+    aboutAddLabel(content, "A Nintendo 64 emulator in pure Zig.", .{ .x = about_pad, .y = aboutTop(height, y, 36), .width = text_w, .height = 36 }, 13, 0.0, muted);
+    y += 40;
+    if (menuTarget()) |target| {
+        if (aboutLink("What's new", .{ .x = about_pad, .y = aboutTop(height, y, 22), .width = text_w, .height = 22 }, target)) |link| {
+            _ = msg1(content, "addSubview:", link);
+            _ = msg0(link, "release");
+        }
+        y += 22 + about_btn_gap;
+        if (aboutCopyButton(.{ .x = about_pad, .y = aboutTop(height, y, about_btn_h), .width = text_w, .height = about_btn_h }, target)) |copy| {
+            _ = msg1(content, "addSubview:", copy);
+            _ = msg0(copy, "release");
+        }
     }
-    _ = msg1(alert, "addButtonWithTitle:", ok);
-    _ = msgI64(alert, "runModal");
+    about_panel = panel;
+    _ = msg0(panel, "center");
+    _ = msg1u8(app, "activateIgnoringOtherApps:", 1);
+    _ = msg1(panel, "makeKeyAndOrderFront:", null);
 }
 
-fn aboutImage(side: f64) ?Id {
-    const bytes = if (darkAqua()) about_logo_dark else about_logo_light;
-    const data = msgBytes(class("NSData"), "dataWithBytes:length:", bytes.ptr, bytes.len) orelse return null;
-    const image = msg1(msg0(class("NSImage"), "alloc"), "initWithData:", data) orelse return null;
-    setImageSize(image, side, side * about_logo_h / about_logo_w);
-    return image;
+fn aboutTop(bounds_h: f64, from_top: f64, height: f64) f64 {
+    return bounds_h - from_top - height;
 }
 
-/// The lockup sits under the title. The icon well is too small for the wordmark.
-fn aboutLogo() ?Id {
-    const side: f64 = 280;
-    const height = side * about_logo_h / about_logo_w;
-    const width: f64 = 280;
-    const image = aboutImage(side) orelse return null;
-    const host = msgRect(msg0(class("NSView"), "alloc"), "initWithFrame:", .{ .x = 0, .y = 0, .width = width, .height = height }) orelse {
-        _ = msg0(image, "release");
+fn aboutAddLabel(content: Id, text: [*:0]const u8, frame: NSRect, size: f64, weight: f64, color: Id) void {
+    const field = aboutLabel(text, frame, size, weight, color) orelse return;
+    _ = msg1(content, "addSubview:", field);
+    _ = msg0(field, "release");
+}
+
+fn aboutLabel(text: [*:0]const u8, frame: NSRect, size: f64, weight: f64, color: Id) ?Id {
+    const field = msgRect(msg0(class("NSTextField"), "alloc"), "initWithFrame:", frame) orelse return null;
+    const value = msgStr(class("NSString"), "stringWithUTF8String:", text) orelse {
+        _ = msg0(field, "release");
         return null;
     };
-    const frame = NSRect{ .x = (width - side) / 2, .y = 0, .width = side, .height = height };
-    const view = msgRect(msg0(class("NSImageView"), "alloc"), "initWithFrame:", frame) orelse {
-        _ = msg0(image, "release");
-        _ = msg0(host, "release");
-        return null;
-    };
-    _ = msg1u64(view, "setImageScaling:", 3);
-    _ = msg1(view, "setImage:", image);
-    _ = msg0(image, "release");
-    _ = msg1(host, "addSubview:", view);
-    _ = msg0(view, "release");
-    return host;
+    _ = msg1(field, "setStringValue:", value);
+    _ = msg1u8(field, "setEditable:", 0);
+    _ = msg1u8(field, "setBezeled:", 0);
+    _ = msg1u8(field, "setDrawsBackground:", 0);
+    _ = msg1u8(field, "setSelectable:", 0);
+    _ = msg1u64(field, "setAlignment:", 1);
+    if (aboutFont(size, weight)) |font| _ = msg1(field, "setFont:", font);
+    if (color != null) _ = msg1(field, "setTextColor:", color);
+    if (frame.height > 20) {
+        _ = msg1u8(field, "setUsesSingleLineMode:", 0);
+        if (msg0(field, "cell")) |cell| _ = msg1u8(cell, "setWraps:", 1);
+    }
+    return field;
 }
 
-fn darkAqua() bool {
-    const app = msg0(class("NSApplication"), "sharedApplication") orelse return false;
-    const appearance = msg0(app, "effectiveAppearance") orelse return false;
-    const aqua = msgStr(class("NSString"), "stringWithUTF8String:", "NSAppearanceNameAqua") orelse return false;
-    const dark = msgStr(class("NSString"), "stringWithUTF8String:", "NSAppearanceNameDarkAqua") orelse return false;
-    const names = msg0(class("NSMutableArray"), "array") orelse return false;
-    _ = msg1(names, "addObject:", aqua);
-    _ = msg1(names, "addObject:", dark);
-    const match = msg1(appearance, "bestMatchFromAppearancesWithNames:", names) orelse return false;
-    return msgBool1(match, "isEqualToString:", dark) != 0;
+fn aboutLink(title: [*:0]const u8, frame: NSRect, target: Id) ?Id {
+    const button = msgRect(msg0(class("NSButton"), "alloc"), "initWithFrame:", frame) orelse return null;
+    const text = msgStr(class("NSString"), "stringWithUTF8String:", title) orelse {
+        _ = msg0(button, "release");
+        return null;
+    };
+    _ = msg1(button, "setTitle:", text);
+    _ = msg1(button, "setTarget:", target);
+    msgSel(button, "setAction:", selector("aboutWhatsNew:"));
+    _ = msg1u8(button, "setBordered:", 0);
+    _ = msg1u64(button, "setAlignment:", 1);
+    if (aboutFont(13, 0.23)) |font| _ = msg1(button, "setFont:", font);
+    if (msg0(class("NSColor"), "linkColor")) |blue| _ = msg1(button, "setContentTintColor:", blue);
+    return button;
+}
+
+fn aboutCopyButton(frame: NSRect, target: Id) ?Id {
+    const button = msgRect(msg0(class("NSButton"), "alloc"), "initWithFrame:", frame) orelse return null;
+    const text = msgStr(class("NSString"), "stringWithUTF8String:", "Copy Version Info") orelse {
+        _ = msg0(button, "release");
+        return null;
+    };
+    _ = msg1(button, "setTitle:", text);
+    _ = msg1(button, "setTarget:", target);
+    msgSel(button, "setAction:", selector("aboutCopy:"));
+    _ = msg1u64(button, "setButtonType:", 7);
+    _ = msg1u64(button, "setBezelStyle:", 1);
+    if (aboutFont(13, 0.23)) |font| _ = msg1(button, "setFont:", font);
+    return button;
+}
+
+fn aboutFont(size: f64, weight: f64) Id {
+    const F = *const fn (Id, Sel, f64, f64) callconv(.c) Id;
+    const f: F = @ptrCast(&objc_msgSend);
+    return f(class("NSFont"), selector("systemFontOfSize:weight:"), size, weight);
+}
+
+fn onAboutWhatsNew(_: Id, _: Sel, _: Id) callconv(.c) void {
+    const held = autorelease();
+    defer drain(held);
+    const workspace = msg0(class("NSWorkspace"), "sharedWorkspace") orelse return;
+    const url_text = msgStr(class("NSString"), "stringWithUTF8String:", about_whats_new_url) orelse return;
+    const url = msg1(class("NSURL"), "URLWithString:", url_text) orelse return;
+    _ = msgBool1(workspace, "openURL:", url);
+}
+
+fn onAboutCopy(_: Id, _: Sel, _: Id) callconv(.c) void {
+    const held = autorelease();
+    defer drain(held);
+    const board = msg0(class("NSPasteboard"), "generalPasteboard") orelse return;
+    _ = msgI64(board, "clearContents");
+    const text = msgStr(class("NSString"), "stringWithUTF8String:", "ultra-z64 " ++ about_version) orelse return;
+    const kind = msgStr(class("NSString"), "stringWithUTF8String:", "public.utf8-plain-text") orelse return;
+    _ = msg2(board, "setString:forType:", text, kind);
+}
+
+fn onAboutClosed(_: Id, _: Sel, note: Id) callconv(.c) void {
+    const window = msg0(note, "object");
+    if (window == about_panel) about_panel = null;
 }
 
 fn setImageSize(image: Id, width: f64, height: f64) void {
@@ -473,7 +580,7 @@ pub fn open(bmp: []u8, width: u32, height: u32) error{Failed}!void {
     const frame = NSRect{ .x = 0, .y = 0, .width = @floatFromInt(width), .height = @floatFromInt(height) };
     const window = msgRectMask(msg0(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", frame, 15, 2, 0) orelse return error.Failed;
     _ = msg1u8(window, "setReleasedWhenClosed:", 0);
-    const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra64") orelse return error.Failed;
+    const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra-z64") orelse return error.Failed;
     _ = msg1(window, "setTitle:", title);
     const view = imageView(bmp, frame) orelse return error.Failed;
     _ = msg1(window, "setContentView:", view);
@@ -611,7 +718,7 @@ pub fn show(bmp: []u8, width: u32, height: u32) error{Failed}!void {
     const frame = NSRect{ .x = 0, .y = 0, .width = @floatFromInt(width), .height = @floatFromInt(height) };
     const window = msgRectMask(msg0(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", frame, 15, 2, 0) orelse return error.Failed;
     _ = msg1u8(window, "setReleasedWhenClosed:", 0);
-    const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra64") orelse return error.Failed;
+    const title = msgStr(class("NSString"), "stringWithUTF8String:", "ultra-z64") orelse return error.Failed;
     _ = msg1(window, "setTitle:", title);
 
     const data = msgBytes(class("NSData"), "dataWithBytes:length:", bmp.ptr, bmp.len) orelse return error.Failed;
@@ -651,6 +758,12 @@ fn msg1(recv: Id, name: [*:0]const u8, arg: Id) Id {
     const F = *const fn (Id, Sel, Id) callconv(.c) Id;
     const f: F = @ptrCast(&objc_msgSend);
     return f(recv, selector(name), arg);
+}
+
+fn msg2(recv: Id, name: [*:0]const u8, a: Id, b: Id) Id {
+    const F = *const fn (Id, Sel, Id, Id) callconv(.c) Id;
+    const f: F = @ptrCast(&objc_msgSend);
+    return f(recv, selector(name), a, b);
 }
 
 fn msgImage(recv: Id, name: [*:0]const u8, image: ?*anyopaque, size: NSSize) Id {

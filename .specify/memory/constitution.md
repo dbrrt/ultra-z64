@@ -8,7 +8,7 @@ Sync Impact Report
 - Follow-up TODOs: none
 -->
 
-# ultra64 Constitution
+# ultra-z64 Constitution
 
 ## Core Principles
 
@@ -61,7 +61,7 @@ later wave lands.
 
 ## Product
 
-ultra64 is a Nintendo 64 player: a library and a command named `ultra64`.
+ultra-z64 is a Nintendo 64 player: a library and a command named `ultra-z64`.
 The language is Zig. The compiler is 0.16.0, pinned in `build.zig.zon`
 when the package is created. The library MUST NOT compile or link C
 code, libc, or another emulator. Dynarec, a microcode interpreter that
@@ -75,7 +75,7 @@ It may not read the wall clock.
 
 The library borrows the caller's bytes. The command is the host that
 opens a path, applies the default budget, and calls the library.
-`ultra64 header` arrives with the cartridge wave. `ultra64 run` arrives
+`ultra-z64 header` arrives with the cartridge wave. `ultra-z64 run` arrives
 with the run wave. RDRAM is 4 MiB unless the caller asks for 8 MiB.
 Those are the only two sizes.
 

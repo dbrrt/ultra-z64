@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const ultra64 = @import("ultra64");
+const ultra_z64 = @import("ultra_z64");
 const window = @import("host/window.zig");
 
 pub fn main(init: std.process.Init) void {
@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) void {
 
 fn fail(io: std.Io, message: []const u8) noreturn {
     var line_buf: [128]u8 = undefined;
-    const line = std.fmt.bufPrint(&line_buf, "ultra64: {s}\n", .{message}) catch "ultra64: error\n";
+    const line = std.fmt.bufPrint(&line_buf, "ultra-z64: {s}\n", .{message}) catch "ultra-z64: error\n";
     std.Io.File.stderr().writeStreamingAll(io, line) catch {};
     std.process.exit(1);
 }
@@ -34,11 +34,11 @@ fn run(
     if (args.len < 2) return errorLine(stderr, "missing command");
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "--version")) {
-        stdout.writeAll("ultra64 0.0.0\n") catch return 1;
+        stdout.writeAll("ultra-z64 0.0.0\n") catch return 1;
         return 0;
     }
     if (std.mem.eql(u8, cmd, "--help")) {
-        stdout.writeAll("ultra64 window\nultra64 header FILE\nultra64 demo --frames 1 --window\nultra64 run FILE --frames N --out FRAME.ppm\nultra64 run FILE --frames N --window\n") catch return 1;
+        stdout.writeAll("ultra-z64 window\nultra-z64 header FILE\nultra-z64 demo --frames 1 --window\nultra-z64 run FILE --frames N --out FRAME.ppm\nultra-z64 run FILE --frames N --window\n") catch return 1;
         return 0;
     }
     if (std.mem.eql(u8, cmd, "window")) return windowCommand(io, gpa, stderr);
@@ -47,17 +47,17 @@ fn run(
     if (!std.mem.eql(u8, cmd, "header")) return errorLine(stderr, "unknown command");
     if (args.len < 3) return errorLine(stderr, "missing path");
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(ultra64.default_limit + 1)) catch |err| {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(ultra_z64.default_limit + 1)) catch |err| {
         const message = if (err == error.StreamTooLong) "image exceeds limit" else "cannot read file";
         return errorLine(stderr, message);
     };
     defer gpa.free(bytes);
 
-    var image = ultra64.restore(gpa, bytes, ultra64.default_limit) catch {
+    var image = ultra_z64.restore(gpa, bytes, ultra_z64.default_limit) catch {
         return errorLine(stderr, "rejected image");
     };
     defer image.deinit(gpa);
-    const text = ultra64.formatReport(gpa, image) catch return errorLine(stderr, "error");
+    const text = ultra_z64.formatReport(gpa, image) catch return errorLine(stderr, "error");
     defer gpa.free(text);
     stdout.writeAll(text) catch return 1;
     return 0;
@@ -82,7 +82,7 @@ fn runCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stde
     var show_window = false;
     var identity: ?u32 = null;
     var memory: ?u32 = null;
-    var video: ?ultra64.boot.Video = null;
+    var video: ?ultra_z64.boot.Video = null;
     var index: usize = 3;
     while (index < args.len) : (index += 1) {
         const flag = args[index];
@@ -143,7 +143,7 @@ fn play(
     rom: []const u8,
     identity: ?u32,
     memory: ?u32,
-    video: ?ultra64.boot.Video,
+    video: ?ultra_z64.boot.Video,
     frames: ?u32,
     instructions: ?u32,
     out_path: ?[]const u8,
@@ -155,10 +155,10 @@ fn play(
     var rom_buf = rom_path;
     defer if (rom_buf.ptr != rom_path.ptr) std.heap.page_allocator.free(rom_buf);
     while (true) {
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, rom_buf, gpa, .limited(ultra64.default_limit + 1)) catch |err| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, rom_buf, gpa, .limited(ultra_z64.default_limit + 1)) catch |err| {
             const message = if (err == error.StreamTooLong) "image exceeds limit" else "cannot read file";
             if (show_window and rom_buf.ptr != rom_path.ptr) {
-                window.inform("ultra64", message);
+                window.inform("ultra-z64", message);
                 std.heap.page_allocator.free(rom_buf);
                 rom_buf = rom_path;
                 continue;
@@ -166,9 +166,9 @@ fn play(
             return errorLine(stderr, message);
         };
         defer gpa.free(bytes);
-        var image = ultra64.restore(gpa, bytes, ultra64.default_limit) catch {
+        var image = ultra_z64.restore(gpa, bytes, ultra_z64.default_limit) catch {
             if (show_window and rom_buf.ptr != rom_path.ptr) {
-                window.inform("ultra64", "rejected image");
+                window.inform("ultra-z64", "rejected image");
                 std.heap.page_allocator.free(rom_buf);
                 rom_buf = rom_path;
                 continue;
@@ -176,7 +176,7 @@ fn play(
             return errorLine(stderr, "rejected image");
         };
         defer image.deinit(gpa);
-        const guessed = ultra64.boot.guess(image.bytes);
+        const guessed = ultra_z64.boot.guess(image.bytes);
         const cic = identity orelse guessed.identity;
         const rdram = memory orelse guessed.memory;
         const standard = video orelse guessed.video;
@@ -184,11 +184,11 @@ fn play(
         var gate = Live{};
         defer if (gate.next_rom) |picked| std.heap.page_allocator.free(picked);
         var frame = if (show_window)
-            ultra64.run.watch(gpa, image.bytes, cic, standard, rdram, frames, instructions, gate.host()) catch {
+            ultra_z64.run.watch(gpa, image.bytes, cic, standard, rdram, frames, instructions, gate.host()) catch {
                 return errorLine(stderr, "run failed");
             }
         else
-            ultra64.run.launch(gpa, image.bytes, cic, standard, rdram, frames, instructions) catch {
+            ultra_z64.run.launch(gpa, image.bytes, cic, standard, rdram, frames, instructions) catch {
                 return errorLine(stderr, "run failed");
             };
         defer frame.deinit(gpa);
@@ -204,7 +204,7 @@ fn play(
             var msg_buf: [32]u8 = undefined;
             const msg = std.fmt.bufPrint(msg_buf[0 .. msg_buf.len - 1], "stopped at 0x{x:0>8}", .{@as(u32, @truncate(frame.pc))}) catch unreachable;
             msg_buf[msg.len] = 0;
-            if (show_window) window.inform("ultra64", msg_buf[0..msg.len :0].ptr);
+            if (show_window) window.inform("ultra-z64", msg_buf[0..msg.len :0].ptr);
             return errorLine(stderr, msg);
         }
         return emitFrame(io, gpa, frame, out_path, false, stderr);
@@ -216,11 +216,11 @@ const Live = struct {
     opened: bool = false,
     next_rom: ?[]u8 = null,
 
-    fn host(self: *Live) ultra64.run.Host {
+    fn host(self: *Live) ultra_z64.run.Host {
         return .{ .ptr = self, .show = show, .pad = pad, .audio = hear };
     }
 
-    fn show(ptr: *anyopaque, pixels: []const ultra64.run.Rgba, width: u32, height: u32) bool {
+    fn show(ptr: *anyopaque, pixels: []const ultra_z64.run.Rgba, width: u32, height: u32) bool {
         const live: *Live = @ptrCast(@alignCast(ptr));
         const view = std.mem.bytesAsSlice(window.Pixel, std.mem.sliceAsBytes(pixels));
         const ok = window.showLive(view, width, height);
@@ -238,7 +238,7 @@ const Live = struct {
         @import("audio/speaker.zig").submit(samples, period);
     }
 
-    fn pad(_: *anyopaque) ultra64.run.Pad {
+    fn pad(_: *anyopaque) ultra_z64.run.Pad {
         const held = window.livePad();
         return .{ .buttons = held.buttons, .x = held.x, .y = held.y };
     }
@@ -268,9 +268,9 @@ fn demoCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, std
         } else return errorLine(stderr, "unknown option");
     }
     if (out_path == null and !show_window) show_window = true;
-    const image = ultra64.run.rectangleImage(gpa) catch return errorLine(stderr, "error");
+    const image = ultra_z64.run.rectangleImage(gpa) catch return errorLine(stderr, "error");
     defer gpa.free(image);
-    var frame = ultra64.run.launch(gpa, image, 0, .ntsc, ultra64.machine.rdram_4mib, frames, instructions) catch {
+    var frame = ultra_z64.run.launch(gpa, image, 0, .ntsc, ultra_z64.machine.rdram_4mib, frames, instructions) catch {
         return errorLine(stderr, "run failed");
     };
     defer frame.deinit(gpa);
@@ -280,7 +280,7 @@ fn demoCommand(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, std
 fn emitFrame(
     io: std.Io,
     gpa: std.mem.Allocator,
-    frame: ultra64.run.Outcome,
+    frame: ultra_z64.run.Outcome,
     out_path: ?[]const u8,
     show_window: bool,
     stderr: *std.Io.Writer,
@@ -302,7 +302,7 @@ fn emitFrame(
     return 0;
 }
 
-fn ppmBytes(allocator: std.mem.Allocator, width: u32, height: u32, pixels: []const ultra64.run.Rgba) ![]u8 {
+fn ppmBytes(allocator: std.mem.Allocator, width: u32, height: u32, pixels: []const ultra_z64.run.Rgba) ![]u8 {
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(allocator);
     try list.print(allocator, "P6\n{d} {d}\n255\n", .{ width, height });
@@ -315,12 +315,12 @@ fn ppmBytes(allocator: std.mem.Allocator, width: u32, height: u32, pixels: []con
 }
 
 fn errorLine(stderr: *std.Io.Writer, message: []const u8) u8 {
-    stderr.print("ultra64: {s}\n", .{message}) catch return 1;
+    stderr.print("ultra-z64: {s}\n", .{message}) catch return 1;
     return 1;
 }
 
 fn exePath() []const u8 {
-    return @import("build_options").ultra64_exe;
+    return @import("build_options").ultra_z64_exe;
 }
 
 test "header command prints the big-endian fixture" {
@@ -391,7 +391,7 @@ test "demo writes the rectangle" {
 test "a stopped run prints the pc and exits 1" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const image = try ultra64.run.stopImage(allocator);
+    const image = try ultra_z64.run.stopImage(allocator);
     defer allocator.free(image);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -408,14 +408,14 @@ test "a stopped run prints the pc and exits 1" {
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     try std.testing.expect(result.term == .exited and result.term.exited == 1);
-    try std.testing.expectEqualStrings("ultra64: stopped at 0x80000404\n", result.stderr);
+    try std.testing.expectEqualStrings("ultra-z64: stopped at 0x80000404\n", result.stderr);
 }
 
 test "the window shows the rectangle pixels and does not open an empty frame" {
     const allocator = std.testing.allocator;
-    const image = try ultra64.run.rectangleImage(allocator);
+    const image = try ultra_z64.run.rectangleImage(allocator);
     defer allocator.free(image);
-    var frame = try ultra64.run.launch(allocator, image, 0, .ntsc, ultra64.machine.rdram_4mib, 1, 10_000);
+    var frame = try ultra_z64.run.launch(allocator, image, 0, .ntsc, ultra_z64.machine.rdram_4mib, 1, 10_000);
     defer frame.deinit(allocator);
     const view = try allocator.alloc(window.Pixel, frame.pixels.len);
     defer allocator.free(view);

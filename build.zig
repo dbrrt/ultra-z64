@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
     const fast_play = if (comptime @hasField(@TypeOf(optimize), "fast")) .fast else .ReleaseFast;
     const play_optimize = if (debug_play and !b.user_input_options.contains("optimize")) fast_play else optimize;
 
-    const mod = b.addModule("ultra64", .{
+    const mod = b.addModule("ultra_z64", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -50,10 +50,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = play_optimize,
     });
-    exe_mod.addImport("ultra64", play_lib);
+    exe_mod.addImport("ultra_z64", play_lib);
     linkWindow(exe_mod, target);
     exe_mod.addImport("logos", play_logos);
-    const exe = b.addExecutable(.{ .name = "ultra64", .root_module = exe_mod });
+    const exe = b.addExecutable(.{ .name = "ultra-z64", .root_module = exe_mod });
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -63,20 +63,20 @@ pub fn build(b: *std.Build) void {
     } else if (b.args) |args| {
         run_cmd.addArgs(args);
     }
-    const run_step = b.step("run", "Run ultra64");
+    const run_step = b.step("run", "Run ultra-z64");
     run_step.dependOn(&run_cmd.step);
 
     const lib_tests = b.addTest(.{ .root_module = mod });
     const run_lib_tests = b.addRunArtifact(lib_tests);
 
     const options = b.addOptions();
-    options.addOptionPath("ultra64_exe", exe.getEmittedBin());
+    options.addOptionPath("ultra_z64_exe", exe.getEmittedBin());
     const cli_mod = b.createModule(.{
         .root_source_file = b.path("src/cli.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "ultra64", .module = mod },
+            .{ .name = "ultra_z64", .module = mod },
             .{ .name = "build_options", .module = options.createModule() },
         },
     });
@@ -109,7 +109,7 @@ pub fn build(b: *std.Build) void {
         .strip = true,
     });
     const wasm = b.addExecutable(.{
-        .name = "ultra64",
+        .name = "ultra-z64",
         .root_module = wasm_mod,
     });
     wasm.entry = .disabled;

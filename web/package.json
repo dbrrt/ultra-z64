@@ -1,9 +1,9 @@
 {
-  "name": "ultra64-web",
+  "name": "ultra-z64-web",
   "private": true,
   "type": "module",
   "scripts": {
-    "wasm": "cd .. && zig build wasm && mkdir -p web/public && cp zig-out/bin/ultra64.wasm web/public/ultra64.wasm",
+    "wasm": "cd .. && zig build wasm && mkdir -p web/public && cp zig-out/bin/ultra-z64.wasm web/public/ultra-z64.wasm",
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",

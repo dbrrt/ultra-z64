@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/icon.png" alt="ultra64" width="240">
+  <img src="assets/icon.png" alt="ultra-z64" width="240">
 </h1>
 
 <p align="center">
@@ -21,24 +21,25 @@
   <a href="#license">License</a>
 </p>
 
+<details>
+<summary>Screenshots</summary>
+
 <table>
 <tr>
 <td width="50%" align="center" valign="top">
-<img src="assets/sm64.png" alt="Super Mario 64 title screen with PRESS START" width="400">
+<img src="assets/sm64.png" alt="Super Mario 64" width="400">
 <br>
 <b>Super Mario 64</b>
-<br>
-Title screen with PRESS START.
 </td>
 <td width="50%" align="center" valign="top">
-<img src="assets/mk64.png" alt="Mario Kart 64 title screen with PUSH START BUTTON" width="400">
+<img src="assets/mk64.png" alt="Mario Kart 64" width="400">
 <br>
 <b>Mario Kart 64</b>
-<br>
-Title screen with PUSH START BUTTON.
 </td>
 </tr>
 </table>
+
+</details>
 
 ```bash
 zig build run -- demo --frames 1 --out frame.ppm
@@ -46,26 +47,26 @@ zig build run -- demo --frames 1 --out frame.ppm
 
 ## Install
 
-ultra64 builds on Zig 0.16 and 0.17.
+ultra-z64 builds on Zig 0.16 and 0.17.
 
 ```bash
 zig fetch --save git+https://github.com/dbrrt/zig-ultra64.git
 ```
 
 ```zig
-const ultra64_dep = b.dependency("ultra64", .{
+const ultra_z64_dep = b.dependency("ultra_z64", .{
     .target = target,
     .optimize = optimize,
 });
-exe.root_module.addImport("ultra64", ultra64_dep.module("ultra64"));
+exe.root_module.addImport("ultra_z64", ultra_z64_dep.module("ultra_z64"));
 ```
 
-A checkout can use `.ultra64 = .{ .path = "../zig-ultra64" }` instead of a fetch.
+A checkout can use `.ultra_z64 = .{ .path = "../zig-ultra64" }` instead of a fetch.
 
 ## Features
 
-- The `ultra64` module borrows the cartridge bytes you pass in.
-- The `ultra64` command boots that image, writes a PPM, or opens a window on macOS and Linux.
+- The `ultra_z64` module borrows the cartridge bytes you pass in.
+- The `ultra-z64` command boots that image, writes a PPM, or opens a window on macOS and Linux.
 - `zig build wasm` builds the browser player.
 
 ## Quick start
@@ -101,10 +102,10 @@ Clone the repo, then run a task.
 | Task | Description |
 | --- | --- |
 | `zig build test` | Run the tests |
-| `zig build run -- …` | Run the ultra64 command |
+| `zig build run -- …` | Run the ultra-z64 command |
 | `zig build wasm` | Build the browser player |
 | `just rebuild` | Delete the Zig cache and open Super Mario 64 |
 
 ## License
 
-[GPL-2.0](LICENSE). Contributions submitted for inclusion in ultra64 are licensed as GPL-2.0, with no additional terms.
+[GPL-2.0](LICENSE). Contributions submitted for inclusion in ultra-z64 are licensed as GPL-2.0, with no additional terms.

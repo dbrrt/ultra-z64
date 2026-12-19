@@ -1,4 +1,4 @@
-//! ultra64 borrows cartridge bytes. This module does not open a path.
+//! ultra-z64 borrows cartridge bytes. This module does not open a path.
 
 const std = @import("std");
 

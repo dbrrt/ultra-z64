@@ -27,7 +27,6 @@ const Api = struct {
     g_variant_get_string: *const fn (Obj, ?*usize) callconv(.c) [*:0]const u8,
     g_signal_connect_data: *const fn (Obj, [*:0]const u8, *const anyopaque, ?*anyopaque, ?*anyopaque, c_int) callconv(.c) c_ulong,
     g_object_unref: *const fn (Obj) callconv(.c) void,
-    g_object_get: *const fn (Obj, [*:0]const u8, ...) callconv(.c) void,
     g_file_get_path: *const fn (Obj) callconv(.c) ?[*:0]u8,
     g_simple_action_group_new: *const fn () callconv(.c) Obj,
     g_simple_action_new: *const fn ([*:0]const u8, ?*const anyopaque) callconv(.c) Obj,
@@ -39,8 +38,10 @@ const Api = struct {
     g_menu_append_submenu: *const fn (Obj, [*:0]const u8, Obj) callconv(.c) void,
     gdk_memory_texture_new: *const fn (c_int, c_int, c_int, Obj, usize) callconv(.c) Obj,
     gdk_texture_new_from_bytes: *const fn (Obj, ?*?*anyopaque) callconv(.c) Obj,
+    gdk_display_get_default: *const fn () callconv(.c) Obj,
+    gdk_display_get_clipboard: *const fn (Obj) callconv(.c) Obj,
+    gdk_clipboard_set_text: *const fn (Obj, [*:0]const u8) callconv(.c) void,
     gtk_init_check: *const fn () callconv(.c) c_int,
-    gtk_settings_get_default: *const fn () callconv(.c) Obj,
     gtk_window_new: *const fn () callconv(.c) Obj,
     gtk_window_set_title: *const fn (Obj, [*:0]const u8) callconv(.c) void,
     gtk_window_set_resizable: *const fn (Obj, c_int) callconv(.c) void,
@@ -80,6 +81,7 @@ const Api = struct {
     gtk_label_set_max_width_chars: *const fn (Obj, c_int) callconv(.c) void,
     gtk_label_set_xalign: *const fn (Obj, f32) callconv(.c) void,
     gtk_button_new_with_label: *const fn ([*:0]const u8) callconv(.c) Obj,
+    gtk_link_button_new_with_label: *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) Obj,
     gtk_menu_button_new: *const fn () callconv(.c) Obj,
     gtk_menu_button_set_label: *const fn (Obj, [*:0]const u8) callconv(.c) void,
     gtk_menu_button_set_has_frame: *const fn (Obj, c_int) callconv(.c) void,
@@ -93,10 +95,6 @@ const Api = struct {
     gtk_file_filter_add_pattern: *const fn (Obj, [*:0]const u8) callconv(.c) void,
     gtk_native_dialog_set_modal: *const fn (Obj, c_int) callconv(.c) void,
     gtk_native_dialog_show: *const fn (Obj) callconv(.c) void,
-    gtk_about_dialog_new: *const fn () callconv(.c) Obj,
-    gtk_about_dialog_set_program_name: *const fn (Obj, [*:0]const u8) callconv(.c) void,
-    gtk_about_dialog_set_comments: *const fn (Obj, [*:0]const u8) callconv(.c) void,
-    gtk_about_dialog_set_logo: *const fn (Obj, Obj) callconv(.c) void,
 };
 
 const horizontal: c_int = 0;
@@ -104,6 +102,7 @@ const vertical: c_int = 1;
 const align_fill: c_int = 0;
 const align_start: c_int = 1;
 const align_end: c_int = 2;
+const align_center: c_int = 3;
 const phase_capture: c_int = 1;
 const connect_swapped: c_int = 2;
 const action_open: c_int = 0;
@@ -147,8 +146,8 @@ fn ready() bool {
         if (dl.load(Api, "libgtk-4.so.1")) |api| {
             gtk = api;
             // The desktop files the window and its recent cartridges under this name.
-            gtk.g_set_prgname("ultra64");
-            gtk.g_set_application_name("ultra64");
+            gtk.g_set_prgname("ultra-z64");
+            gtk.g_set_application_name("ultra-z64");
             if (gtk.gtk_init_check() != 0) loaded = .ready;
         }
     }
@@ -212,7 +211,7 @@ fn showFrame(pixels: []const u8, width: u32, height: u32) error{Failed}!void {
 
 fn openShell(win_w: u32, win_h: u32, menus: bool) error{Failed}!void {
     const window = gtk.gtk_window_new() orelse return error.Failed;
-    gtk.gtk_window_set_title(window, "ultra64");
+    gtk.gtk_window_set_title(window, "ultra-z64");
     const picture = gtk.gtk_picture_new();
     gtk.gtk_picture_set_keep_aspect_ratio(picture, 0);
     gtk.gtk_picture_set_can_shrink(picture, 1);
@@ -415,32 +414,67 @@ fn onController(_: Obj, _: Obj, _: ?*anyopaque) callconv(.c) void {
 }
 
 fn onAbout(_: Obj, _: Obj, _: ?*anyopaque) callconv(.c) void {
-    const about = gtk.gtk_about_dialog_new() orelse return;
-    gtk.gtk_about_dialog_set_program_name(about, "ultra64");
-    gtk.gtk_about_dialog_set_comments(about, "A Nintendo 64 emulator in pure Zig.");
-    if (aboutLogo()) |logo| {
-        gtk.gtk_about_dialog_set_logo(about, logo);
-        gtk.g_object_unref(logo);
+    const dialog = gtk.gtk_window_new() orelse return;
+    gtk.gtk_window_set_title(dialog, "");
+    gtk.gtk_window_set_resizable(dialog, 0);
+    const box = gtk.gtk_box_new(vertical, 0);
+    gtk.gtk_widget_set_margin_top(box, 24);
+    gtk.gtk_widget_set_margin_bottom(box, 24);
+    gtk.gtk_widget_set_margin_start(box, 24);
+    gtk.gtk_widget_set_margin_end(box, 24);
+    gtk.gtk_widget_set_size_request(box, 252, -1);
+    if (aboutIcon()) |icon| {
+        const picture = gtk.gtk_picture_new();
+        gtk.gtk_picture_set_paintable(picture, icon);
+        gtk.gtk_picture_set_can_shrink(picture, 1);
+        gtk.gtk_widget_set_size_request(picture, 112, 112);
+        gtk.gtk_widget_set_halign(picture, align_center);
+        gtk.gtk_widget_set_margin_bottom(picture, 16);
+        gtk.gtk_box_append(box, picture);
+        gtk.g_object_unref(icon);
     }
-    runModal(about);
+    const name = gtk.gtk_label_new("ultra-z64");
+    gtk.gtk_widget_add_css_class(name, "title-1");
+    gtk.gtk_label_set_xalign(name, 0.5);
+    gtk.gtk_box_append(box, name);
+    const version = gtk.gtk_label_new("Version 0.0.0");
+    gtk.gtk_label_set_xalign(version, 0.5);
+    gtk.gtk_widget_set_margin_top(version, 2);
+    gtk.gtk_box_append(box, version);
+    const tagline = gtk.gtk_label_new("A Nintendo 64 emulator in pure Zig.");
+    gtk.gtk_label_set_wrap(tagline, 1);
+    gtk.gtk_label_set_max_width_chars(tagline, 32);
+    gtk.gtk_label_set_xalign(tagline, 0.5);
+    gtk.gtk_widget_add_css_class(tagline, "dim-label");
+    gtk.gtk_widget_set_margin_top(tagline, 4);
+    gtk.gtk_box_append(box, tagline);
+    const link = gtk.gtk_link_button_new_with_label("https://github.com/dbrrt/zig-ultra64", "What's new");
+    gtk.gtk_widget_set_halign(link, align_center);
+    gtk.gtk_widget_set_margin_top(link, 8);
+    gtk.gtk_box_append(box, link);
+    const copy = gtk.gtk_button_new_with_label("Copy Version Info");
+    gtk.gtk_widget_set_margin_top(copy, 16);
+    gtk.gtk_widget_set_size_request(copy, -1, 36);
+    connect(copy, "clicked", &onAboutCopy, dialog);
+    gtk.gtk_box_append(box, copy);
+    gtk.gtk_window_set_child(dialog, box);
+    const typed = gtk.gtk_event_controller_key_new();
+    connect(typed, "key-pressed", &onDialogKey, dialog);
+    gtk.gtk_widget_add_controller(dialog, typed);
+    runModal(dialog);
 }
 
-fn aboutLogo() Obj {
-    const png = if (darkTheme()) logos.dark else logos.light;
-    const bytes = gtk.g_bytes_new_static(png.ptr, png.len) orelse return null;
+fn aboutIcon() Obj {
+    const bytes = gtk.g_bytes_new_static(logos.icon.ptr, logos.icon.len) orelse return null;
     defer gtk.g_bytes_unref(bytes);
     return gtk.gdk_texture_new_from_bytes(bytes, null);
 }
 
-/// A dark theme is asked for by the setting or named by the theme itself, such as Yaru-dark.
-fn darkTheme() bool {
-    const settings = gtk.gtk_settings_get_default() orelse return false;
-    var prefer: c_int = 0;
-    var name: ?[*:0]u8 = null;
-    gtk.g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer, "gtk-theme-name", &name, @as(?*anyopaque, null));
-    defer gtk.g_free(name);
-    if (prefer != 0) return true;
-    return std.ascii.endsWithIgnoreCase(std.mem.span(name orelse return false), "dark");
+fn onAboutCopy(_: Obj, dialog: ?*anyopaque) callconv(.c) void {
+    _ = dialog;
+    const display = gtk.gdk_display_get_default() orelse return;
+    const clip = gtk.gdk_display_get_clipboard(display) orelse return;
+    gtk.gdk_clipboard_set_text(clip, "ultra-z64 0.0.0");
 }
 
 pub fn inform(title: [*:0]const u8, body: [*:0]const u8) void {

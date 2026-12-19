@@ -441,15 +441,14 @@ fn storeTile(self: *Rdp, word: u64) void {
         .mask_s = @truncate(word >> 4),
         .shift_s = @truncate(word),
         // A 32-bit row keeps red and green on this line and blue and alpha in the other half of texture memory. The line is the 16-bit stride.
-        // Width 1 is the unset image: games often SetTile before SetTextureImage, and the later load uses the real width.
+        // Width 1 is the unset image. The load sees the real width and sets the split.
         .packed16 = split32Line(siz, line, self.tex_width),
     };
 }
 
-/// A 32-bit tile stores two bytes per texel on the line. The match is the image width, or any non-zero line while the image width is still the unset 1.
+/// A 32-bit tile stores two bytes per texel on the line. The match is the image width. Width 1 is unset, so the later load decides the split.
 fn split32Line(size: u2, line: u16, width: u32) bool {
-    if (size != 3 or line == 0 or width == 0) return false;
-    if (width == 1) return true;
+    if (size != 3 or line == 0 or width <= 1) return false;
     return @as(u32, line) * 4 == width;
 }
 
@@ -3553,7 +3552,8 @@ test "a 32-bit load splits after the tile was set on the previous image width" {
     @memcpy(m.rdram[0x800..][0..texels.len], &texels);
     m.rdp.tex_width = 1;
     storeTile(&m.rdp, 0x3518020000000000);
-    try std.testing.expect(m.rdp.tiles[0].packed16);
+    // Width 1 is unset. The load below sees the real width and splits.
+    try std.testing.expect(!m.rdp.tiles[0].packed16);
     m.rdp.tex_set = true;
     m.rdp.tex_format = 0;
     m.rdp.tex_size = 3;

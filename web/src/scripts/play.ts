@@ -189,7 +189,7 @@ export function start(): void {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${(label() || "ultra64").replaceAll(" ", "-")}.sav`;
+    link.download = `${(label() || "ultra-z64").replaceAll(" ", "-")}.sav`;
     link.click();
     URL.revokeObjectURL(url);
   });
@@ -267,7 +267,7 @@ async function attachSave(kindValue: string, file: File | null): Promise<string>
 }
 
 async function loadPlayer(): Promise<Exports> {
-  const response = await fetch("/ultra64.wasm");
+  const response = await fetch("/ultra-z64.wasm");
   const type = response.headers.get("content-type") ?? "";
   const result = type.includes("wasm")
     ? await WebAssembly.instantiateStreaming(response)

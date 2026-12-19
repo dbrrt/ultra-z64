@@ -1,8 +1,8 @@
 .{
-    .name = .ultra64,
+    .name = .ultra_z64,
     .version = "0.0.0",
     .minimum_zig_version = "0.16.0",
-    .fingerprint = 0x70d3051c50b56051,
+    .fingerprint = 0x4346b67de2359ba2,
     .dependencies = .{},
     .paths = .{
         "build.zig",
