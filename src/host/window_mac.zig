@@ -362,11 +362,16 @@ const about_version = "0.0.0";
 const about_whats_new_url = "https://github.com/dbrrt/zig-ultra64";
 var about_panel: Id = null;
 
-/// Dock and Cmd-Tab icon. The PNG is the console character on an orange square.
+/// Dock and Cmd-Tab icon. The PNG is the console character inset on the macOS icon grid.
 fn installAppIcon(app: Id) void {
-    const image = appIconImage() orelse return;
+    const image = dockIconImage() orelse return;
     _ = msg1(app, "setApplicationIconImage:", image);
     _ = msg0(image, "release");
+}
+
+fn dockIconImage() ?Id {
+    const data = msgBytes(class("NSData"), "dataWithBytes:length:", logos.dock.ptr, logos.dock.len) orelse return null;
+    return msg1(msg0(class("NSImage"), "alloc"), "initWithData:", data);
 }
 
 fn appIconImage() ?Id {
