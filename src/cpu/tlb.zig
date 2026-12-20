@@ -157,11 +157,15 @@ fn legalMask(page_mask: u64) bool {
 
 fn matches(slot: Tlb.Slot, addr: u64, asid: u8) bool {
     if (!slot.present) return false;
+    // 32-bit kernel addresses are stored sign-extended. Compare the folded
+    // VPN so a kseg3 overlay such as 0xE0000000 still hits its TLB entry.
+    const left = fold32(addr);
+    const right = fold32(slot.entry_hi);
     const field: u64 = (slot.page_mask >> 13) & 0xFFF;
     const vpn_mask = ~((field << 13) | 0x1FFF);
-    if ((addr & vpn_mask) != (slot.entry_hi & vpn_mask)) return false;
-    const addr_region: u2 = @truncate(addr >> 62);
-    const entry_region: u2 = @truncate(slot.entry_hi >> 62);
+    if ((left & vpn_mask) != (right & vpn_mask)) return false;
+    const addr_region: u2 = @truncate(left >> 62);
+    const entry_region: u2 = @truncate(right >> 62);
     if (addr_region != entry_region) return false;
     if (slot.global) return true;
     return @as(u8, @truncate(slot.entry_hi)) == asid;

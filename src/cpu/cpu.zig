@@ -2311,6 +2311,28 @@ test "a sign-extended kernel address reaches the same physical byte" {
     try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB, 0xCC, 0xDD }, m.rdram[0x1000..0x1004]);
 }
 
+test "a sign-extended kseg3 mapping hits the same virtual page" {
+    var m = try fresh();
+    defer m.deinit();
+    // Paper Mario maps overlay pages at 0xE00xxxxx. MTC0 sign-extends that
+    // EntryHi, and a 32-bit load uses the same sign-extended address.
+    m.cpu.cop0.entry_hi = 0xFFFFFFFFE0000000;
+    m.cpu.cop0.entry_lo0 = (2 << 6) | 7; // PA 0x2000, V|D|G
+    m.cpu.cop0.entry_lo1 = 1;
+    m.cpu.cop0.page_mask = 0;
+    try std.testing.expect(m.cpu.tlb.write(&m.cpu.cop0, 0));
+    m.rdram[0x2000] = 0x5A;
+    m.cpu.cop0.status = 0;
+    m.cpu.r[1] = 0xFFFFFFFFE0000000;
+    runProgram(&m, &.{encI(0x24, 1, 2, 0)}, 1); // lbu r2, 0(r1)
+    try std.testing.expect(!m.cpu.stopped);
+    try expectReg(&m, 2, 0x5A);
+
+    m.cpu.cop0.entry_hi = 0xFFFFFFFFE0000000;
+    runWord(&m, 0x42000008); // tlbp
+    try std.testing.expectEqual(@as(u64, 0), m.cpu.cop0.index);
+}
+
 fn runScalarTask() !u32 {
     var m = try fresh();
     defer m.deinit();
