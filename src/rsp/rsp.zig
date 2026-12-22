@@ -455,7 +455,7 @@ pub const Rsp = struct {
 
     inline fn readWrap(self: *const Rsp, addr: u32, comptime n: u32) u32 {
         const at = addr & 0xFFF;
-        if (at <= bank_bytes - n) return std.mem.readInt(std.meta.Int(.unsigned, n * 8), self.dmem[at..][0..n], .big);
+        if (at <= bank_bytes - n) return std.mem.readInt(@Int(.unsigned, n * 8), self.dmem[at..][0..n], .big);
         var value: u32 = 0;
         var i: u32 = 0;
         while (i < n) : (i += 1) value = (value << 8) | self.dmem[(addr +% i) & 0xFFF];
@@ -464,7 +464,7 @@ pub const Rsp = struct {
 
     inline fn writeWrap(self: *Rsp, addr: u32, value: u32, comptime n: u32) void {
         const at = addr & 0xFFF;
-        if (at <= bank_bytes - n) return std.mem.writeInt(std.meta.Int(.unsigned, n * 8), self.dmem[at..][0..n], @truncate(value), .big);
+        if (at <= bank_bytes - n) return std.mem.writeInt(@Int(.unsigned, n * 8), self.dmem[at..][0..n], @truncate(value), .big);
         var i: u32 = 0;
         while (i < n) : (i += 1) {
             const shift: u5 = @intCast((n - 1 - i) * 8);
