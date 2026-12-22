@@ -95,6 +95,13 @@ pub fn boot(m: *Machine, image: []const u8, identity: u32, video: Video) Error!v
     if (kind == .cic6103 and image.len >= 0x768 and m.rdram.len >= 0x2A8) {
         @memcpy(m.rdram[0..0x2A8], image[0x4C0..0x768]);
     }
+    // The last step of that IPL3 fills both RSP memories with ones and leaves its chip number in the first instruction word.
+    // Excitebike checks both words. When one is missing it adds a delay loop to every picture and lengthens it each time.
+    if (kind == .cic6103) {
+        @memset(&m.rsp.dmem, 0xFF);
+        @memset(&m.rsp.imem, 0xFF);
+        std.mem.writeInt(u32, m.rsp.imem[0..4], chipWord(kind), .big);
+    }
 }
 
 const Kind = enum { homebrew, cic6101, cic6102, cic6103, cic6105, cic6106, cic7102 };
@@ -201,6 +208,25 @@ test "guess reads the IPL3 CRC and the country byte" {
     try std.testing.expectEqual(@as(u32, 0), identityFromCrc(0xDEADBEEF));
     try std.testing.expect(videoFromCountry('E') == .ntsc);
     try std.testing.expect(videoFromCountry('P') == .pal);
+}
+
+test "6103 leaves ones in the RSP memories and its number in the first instruction word" {
+    const allocator = std.testing.allocator;
+    var image: [0x1008]u8 = @splat(0);
+    std.mem.writeInt(u32, image[8..12], 0x80125C00, .big);
+    var m = try Machine.init(allocator, &image, machine_mod.rdram_4mib);
+    defer m.deinit();
+    try boot(&m, &image, 6103, .pal);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), std.mem.readInt(u32, m.rsp.dmem[0..4], .big));
+    try std.testing.expectEqual(@as(u32, 6103), std.mem.readInt(u32, m.rsp.imem[0..4], .big));
+    try std.testing.expectEqual(@as(u8, 0xFF), m.rsp.imem[4]);
+    try std.testing.expectEqual(@as(u8, 0xFF), m.rsp.imem[0xFFF]);
+
+    var other = try Machine.init(allocator, &image, machine_mod.rdram_4mib);
+    defer other.deinit();
+    try boot(&other, &image, 6102, .ntsc);
+    try std.testing.expectEqual(@as(u8, 0), other.rsp.dmem[0]);
+    try std.testing.expectEqual(@as(u8, 0), other.rsp.imem[0]);
 }
 
 test "6103 subtracts 0x100000 and a bad identity writes nothing" {

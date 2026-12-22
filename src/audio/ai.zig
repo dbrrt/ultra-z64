@@ -1,4 +1,5 @@
 //! Audio samples. A length write copies before it returns. The caller owns the buffer.
+//! While a full video field runs, a buffer then plays for as long as its samples last. One more can wait behind it.
 
 pub const Ai = struct {
     address: u32 = 0,
@@ -9,12 +10,23 @@ pub const Ai = struct {
     interrupt: bool = false,
     samples: []u8 = &.{},
     used: usize = 0,
+    /// Retired instructions in one second, set by the machine while a full field runs. 0 finishes each buffer at once, which the short fixtures pin.
+    pace: u32 = 0,
+    /// Retired instructions left in the buffer that is playing, out of `span`.
+    remain: u32 = 0,
+    span: u32 = 0,
+    playing: u32 = 0,
+    /// Bytes in the buffer that waits. 0 is none.
+    waiting: u32 = 0,
+
+    /// Video clocks in one second. The sample period counts them.
+    const video_rate: u64 = 48_681_812;
 
     pub const Write = enum { ok, absent, denied };
 
     pub fn read(self: *const Ai, offset: u32) ?u32 {
         return switch (offset) {
-            0x00, 0x04, 0x08, 0x10, 0x14 => self.length,
+            0x00, 0x04, 0x08, 0x10, 0x14 => if (self.remain != 0) self.left() else self.length,
             0x0C => self.status(),
             else => null,
         };
@@ -39,19 +51,55 @@ pub const Ai = struct {
     fn consume(self: *Ai, rdram: []u8) Write {
         if (self.enable == 0 or self.length == 0) return .ok;
         const len = self.length;
+        // Both places are taken. The hardware drops this write, and software checks the full bit first.
+        if (self.waiting != 0) {
+            self.length = 0;
+            return .ok;
+        }
         if (@as(u64, self.address) + len > rdram.len) return .denied;
         if (self.used > self.samples.len or @as(usize, len) > self.samples.len - self.used) return .denied;
         const addr: usize = self.address;
         @memcpy(self.samples[self.used..][0..len], rdram[addr..][0..len]);
         self.used += len;
         self.length = 0;
-        self.interrupt = true;
+        if (self.remain != 0) {
+            self.waiting = len;
+            return .ok;
+        }
+        self.start(len);
         return .ok;
+    }
+
+    /// The interrupt marks the start of a buffer, so software has that long to queue the next one.
+    fn start(self: *Ai, len: u32) void {
+        self.interrupt = true;
+        if (self.pace == 0 or self.period == 0) return;
+        const clocks = @as(u64, len / 4) * (self.period + 1);
+        self.span = @intCast(@max(clocks * self.pace / video_rate, 1));
+        self.remain = self.span;
+        self.playing = len;
+    }
+
+    /// One retired instruction. True when the waiting buffer starts.
+    pub fn retire(self: *Ai) bool {
+        if (self.remain == 0) return false;
+        self.remain -= 1;
+        if (self.remain != 0 or self.waiting == 0) return false;
+        const next = self.waiting;
+        self.waiting = 0;
+        self.start(next);
+        return true;
+    }
+
+    fn left(self: *const Ai) u32 {
+        return @intCast(@as(u64, self.playing) * self.remain / self.span & ~@as(u64, 7));
     }
 
     fn status(self: *const Ai) u32 {
         var word: u32 = (1 << 24) | (1 << 20);
         if (self.enable != 0) word |= 1 << 25;
+        if (self.remain != 0) word |= 1 << 30;
+        if (self.waiting != 0) word |= (1 << 31) | 1;
         return word;
     }
 };
@@ -79,6 +127,45 @@ test "32 stereo samples match and a second run matches" {
     try stdOk(again.write(0x08, 1, &rdram));
     try stdOk(again.write(0x04, 128, &rdram));
     try stdEqual(first[0..], second[0..]);
+}
+
+test "a paced buffer plays for its samples and the next one starts after it" {
+    const testing = @import("std").testing;
+    var rdram: [128]u8 = @splat(0x11);
+    var samples: [512]u8 = @splat(0);
+    var ai = Ai{ .samples = &samples, .pace = 46_875_000 };
+    try stdOk(ai.write(0x10, 1103, &rdram));
+    try stdOk(ai.write(0x08, 1, &rdram));
+    try stdOk(ai.write(0x04, 128, &rdram));
+    // 32 samples of 1104 video clocks are 34016 Count ticks.
+    try testing.expect(ai.interrupt);
+    try stdEqualInt(34016, ai.remain);
+    try stdEqualInt(0x43100000, ai.read(0x0C).?);
+    try stdEqualInt(128, ai.read(0x04).?);
+
+    try stdOk(ai.write(0x0C, 0, &rdram));
+    try stdOk(ai.write(0x04, 64, &rdram));
+    try testing.expect(!ai.interrupt);
+    try stdEqualInt(0xC3100001, ai.read(0x0C).?);
+    try stdUsed(192, ai.used);
+    // A third write finds both places taken and copies nothing.
+    try stdOk(ai.write(0x04, 64, &rdram));
+    try stdUsed(192, ai.used);
+
+    for (0..17008) |_| try testing.expect(!ai.retire());
+    try stdEqualInt(64, ai.read(0x04).?);
+    for (0..17007) |_| try testing.expect(!ai.retire());
+    try testing.expect(ai.retire());
+    try testing.expect(ai.interrupt);
+    try stdEqualInt(0x43100000, ai.read(0x0C).?);
+    try stdEqualInt(17008, ai.remain);
+
+    // The last buffer ends without an interrupt.
+    ai.interrupt = false;
+    for (0..17008) |_| try testing.expect(!ai.retire());
+    try stdEqualInt(0x03100000, ai.read(0x0C).?);
+    try stdEqualInt(0, ai.read(0x04).?);
+    try testing.expect(!ai.interrupt);
 }
 
 test "a misaligned length keeps the aligned bytes" {

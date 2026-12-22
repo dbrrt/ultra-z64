@@ -88,15 +88,14 @@ pub fn watch(
     const want = blanks orelse std.math.maxInt(u32);
     while (seen < want and (instructions == null or retired < instructions.?)) {
         if (machine.cpu.stopped) break;
-        const before = machine.cpu.cop0.count;
-        machine.cpu.run(&machine, 1);
-        if (!machine.rsp.halted and !machine.cpu.stopped) {
-            if (!machine.rsp.pullAhead(machine.rdram, &machine.mi, &machine.rdp, 16)) machine.cpu.stopped = true;
-            machine.mi.sync(&machine.cpu.cop0);
-        }
-        if (machine.cpu.cop0.count == before) continue;
-        retired += 1;
-        into_line += 1;
+        // Nothing outside the processor moves until the scanline ends, so run up to there in one call.
+        const line_length = vi_mod.Vi.lineInstructions(machine.vi.vsync);
+        var limit: u32 = if (machine.vi.vsync == 0) std.math.maxInt(u32) else @max(line_length -| into_line, 1);
+        if (instructions) |budget| limit = @min(limit, budget - retired);
+        const ran = machine.cpu.burst(&machine, limit);
+        if (ran == 0) continue;
+        retired +%= ran;
+        into_line +|= ran;
         if (into_line < vi_mod.Vi.lineInstructions(machine.vi.vsync) or machine.vi.vsync == 0) continue;
         into_line = 0;
         shedAudio(&machine);

@@ -125,7 +125,7 @@ fn isDirect(addr: u64) bool {
     return addr >= 0x80000000 and addr <= 0xBFFFFFFF;
 }
 
-fn inKernel(status: u64) bool {
+pub fn inKernel(status: u64) bool {
     return status & 6 != 0 or (status >> 3) & 3 == 0;
 }
 

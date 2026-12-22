@@ -1430,6 +1430,53 @@ samples as four-bit. Paper Mario speech-box backs and bubble tiles.
 Exit test: non-environment combine fill is red; multi-row CI4 paints
 palette 0 red and 1 green and keeps both TMEM rows.
 
+## Round 24 — Excitebike 64 at full speed
+
+113 through 116 have landed. Excitebike 64 (Europe) drew 5.4 pictures
+a second in a race, and it draws 25 after this round. The race probe
+is not a fixture. `zig build test` does not open a cartridge.
+
+| Wave | Depends on | Delivers |
+|------|------------|----------|
+| 113 | 003, 004, 092 | A burst runs instructions that stay in RDRAM until the next timer or scanline, with the same result as single steps. |
+| 114 | 012, 013 | The vector unit moves eight lanes together. The combiner word and the tile edges are decoded once, not for every pixel. |
+| 115 | 016 | A sound buffer plays for as long as its samples last while a full field runs. |
+| 116 | 007, 105 | CIC 6103 boot leaves the RSP memories the way its IPL3 does. |
+
+### 113 — Burst
+
+`Cpu.burst` runs up to a count of retired instructions. Instructions
+that touch only registers and RDRAM run without polling a device. A
+branch to itself over a no-op, and a loop that only counts one register
+up to another, are stepped over with arithmetic. Count, Random, the
+timer, and the interrupt land on the same instruction as single steps.
+
+Exit test: two loops match single steps for six burst sizes and four
+timer values, in registers, coprocessor 0, delay slot, and memory.
+
+### 114 — Lanes
+
+No result changes. Every earlier vector and RDP pin still matches.
+
+### 115 — Paced audio
+
+The first buffer starts at once and raises the interrupt. A second
+waits, sets full, and raises the interrupt when it starts. A third is
+dropped. Remaining length and busy are reported. A field shorter than
+525 half-lines still finishes the copy at once, so wave 016 matches.
+
+Exit test: 32 samples at period 1103 last 34016 instructions, and the
+waiting buffer starts on the last one.
+
+### 116 — 6103 RSP memory
+
+Both RSP memories hold ones, and the first instruction word holds 6103.
+Excitebike 64 checks the first word of each. When one is missing it
+adds a delay loop to every picture and lengthens it by 100 turns each
+time.
+
+Exit test: a 6103 boot leaves those words, and a 6102 boot leaves zero.
+
 ### 092 — PI wait
 
 The bytes of a successful copy are in place when the length write
@@ -1489,4 +1536,4 @@ section when the constitution currently excludes it.
 
 ## Active feature
 
-`specs/112-prim-ci4`. Waves 001 through 112 are implemented.
+Round 24. Waves 001 through 116 are implemented.

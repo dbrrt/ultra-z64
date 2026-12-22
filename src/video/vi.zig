@@ -73,10 +73,20 @@ pub const Vi = struct {
         return true;
     }
 
+    /// Half-lines in the shortest field a game shows. A fixture uses fewer.
+    pub const full_field: u32 = 525;
+
     /// Retired instructions per scanline. A full NTSC or PAL blank keeps Count near the hardware blank. A short fixture vsync stays at 32 so earlier instruction counts still match.
     pub fn lineInstructions(vsync: u32) u32 {
-        if (vsync >= 525) return 1488;
+        if (vsync >= full_field) return 1488;
         return 32;
+    }
+
+    /// Retired instructions in one second of full fields. 0 for a short fixture field, which has no rate.
+    pub fn instructionsPerSecond(vsync: u32) u32 {
+        if (vsync < full_field) return 0;
+        const fields: u32 = if (vsync >= 600) 50 else 60;
+        return @min(vsync, 0x3FF) * lineInstructions(vsync) * fields;
     }
 
     pub fn publish(self: *const Vi, mi: *mi_mod.Mi, cop0: *cop0_mod.Cop0) void {
@@ -166,6 +176,9 @@ test "a full blank uses the longer scanline and a short one stays at 32" {
     try testing.expectEqual(@as(u32, 1488), Vi.lineInstructions(625));
     try testing.expectEqual(@as(u32, 32), Vi.lineInstructions(32));
     try testing.expectEqual(@as(u32, 32), Vi.lineInstructions(0));
+    try testing.expectEqual(@as(u32, 46_872_000), Vi.instructionsPerSecond(525));
+    try testing.expectEqual(@as(u32, 46_500_000), Vi.instructionsPerSecond(625));
+    try testing.expectEqual(@as(u32, 0), Vi.instructionsPerSecond(32));
 }
 
 test "a vertical scale below one repeats framebuffer lines" {

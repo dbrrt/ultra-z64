@@ -147,6 +147,26 @@ pub const Cop0 = struct {
         self.random = random;
     }
 
+    /// Retires left before Count meets Compare. The retire with this number raises the timer.
+    pub fn untilTimer(self: *const Cop0) u64 {
+        const gap = @as(u32, @truncate(self.compare)) -% @as(u32, @truncate(self.count));
+        return if (gap == 0) 1 << 32 else gap;
+    }
+
+    /// The same Count and Random as `retires` calls to `retire`. The caller keeps the count below `untilTimer`.
+    pub fn retireMany(self: *Cop0, retires: u32) void {
+        if (retires == 0) return;
+        const low: u32 = @truncate(self.count);
+        self.count = (self.count & 0xFFFFFFFF00000000) | (low +% retires);
+        const wired: u32 = @truncate(self.wired & 31);
+        const random: u32 = @truncate(self.random & 31);
+        // Below Wired the first retire reloads 31. From there Random walks down to Wired and wraps.
+        const from: u32 = if (random < wired) 31 else random;
+        const left = if (random < wired) retires - 1 else retires;
+        const span = 32 - wired;
+        self.random = 31 - ((31 - from) + left % span) % span;
+    }
+
     pub fn interruptReady(self: *const Cop0) bool {
         const pending = (self.cause & self.status) & 0xFF00;
         return self.status & 1 != 0 and pending != 0 and self.status & 0x6 == 0;

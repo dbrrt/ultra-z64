@@ -240,6 +240,7 @@ pub const Machine = struct {
             return .ok;
         }
         if (physical >= 0x04500000 and physical < 0x04500018) {
+            self.ai.pace = vi_mod.Vi.instructionsPerSecond(self.vi.vsync);
             switch (self.ai.write(physical - 0x04500000, @truncate(value), self.rdram)) {
                 .ok => {
                     self.noteFinish();
@@ -276,8 +277,25 @@ pub const Machine = struct {
         return .unclaimed;
     }
 
-    pub fn retirePi(self: *Machine) void {
-        if (self.pi.retire()) self.noteFinish();
+    /// One retired instruction on the cartridge and audio timers.
+    pub fn retireTimers(self: *Machine) void {
+        const copied = self.pi.retire();
+        const started = self.ai.retire();
+        if (copied or started) self.noteFinish();
+    }
+
+    /// Instructions that can retire before a timer fires. The next one may raise an interrupt.
+    pub fn quietTimers(self: *const Machine) u32 {
+        const none = std.math.maxInt(u32);
+        const copy = if (self.pi.remain == 0) none else self.pi.remain - 1;
+        const audio = if (self.ai.remain == 0) none else self.ai.remain - 1;
+        return @min(copy, audio);
+    }
+
+    /// The same as `retireTimers` that many times. The caller keeps the count within `quietTimers`.
+    pub fn retireQuiet(self: *Machine, retires: u32) void {
+        self.pi.remain -|= retires;
+        self.ai.remain -|= retires;
     }
 
     fn noteFinish(self: *Machine) void {
@@ -688,7 +706,7 @@ test "one byte of each save kind reads back and an unknown kind changes nothing"
 
 fn finishPi(machine: *Machine) void {
     var left: u32 = pi_mod.Pi.completion;
-    while (left > 0) : (left -= 1) machine.retirePi();
+    while (left > 0) : (left -= 1) machine.retireTimers();
 }
 
 fn readWord(machine: *Machine, addr: u32) !u64 {

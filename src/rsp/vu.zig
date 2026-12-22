@@ -1,4 +1,14 @@
 //! RSP vector file. Lane 0 is the first two bytes in data memory.
+//! Eight lanes move together. The 48-bit accumulator is a 16-bit high part over a 32-bit low part.
+
+const std = @import("std");
+
+const U16 = @Vector(8, u16);
+const I16 = @Vector(8, i16);
+const U32 = @Vector(8, u32);
+const I32 = @Vector(8, i32);
+const Mask = @Vector(8, bool);
+const sixteen: @Vector(8, u5) = @splat(16);
 
 pub const Vec = struct { lane: [8]u16 = @splat(0) };
 
@@ -18,10 +28,10 @@ pub const Vu = struct {
 
     pub fn exec(self: *Vu, dmem: []u8, gpr: *[32]u32, word: u32) bool {
         const op = word >> 26;
+        if (op == 0x12 and word & (1 << 25) != 0) return self.compute(word);
         if (op == 0x32) return self.memop(dmem, gpr, word, false);
         if (op == 0x3A) return self.memop(dmem, gpr, word, true);
-        if (word & (1 << 25) == 0) return self.move(gpr, word);
-        return self.compute(word);
+        return self.move(gpr, word);
     }
 
     fn move(self: *Vu, gpr: *[32]u32, word: u32) bool {
@@ -157,76 +167,63 @@ pub const Vu = struct {
     }
 
     fn vmulf(self: *Vu, vd: usize, vs: Vec, vt: Vec, unsigned: bool) void {
-        for (0..8) |n| {
-            const prod = @as(i64, asI16(vs.lane[n])) * @as(i64, asI16(vt.lane[n])) * 2 + 0x8000;
-            self.accSet(n, @bitCast(prod));
-            self.v[vd].lane[n] = if (unsigned) unsignedOut(self.hi[n], self.md[n]) else self.saturate(n, true, 0x8000, 0x7FFF);
-        }
+        const product = signedLanes(vs) * signedLanes(vt);
+        const round = Acc{ .low = @splat(0x8000), .high = @splat(0) };
+        const acc = round.plus(.doubled(product));
+        self.accStore(acc);
+        self.v[vd].lane = if (unsigned) acc.unsignedMiddle() else acc.middle();
     }
 
     fn vmacf(self: *Vu, vd: usize, vs: Vec, vt: Vec, unsigned: bool) void {
-        for (0..8) |n| {
-            const prod = @as(i64, asI16(vs.lane[n])) * @as(i64, asI16(vt.lane[n])) * 2;
-            self.accSet(n, self.accGet(n) +% @as(u64, @bitCast(prod)));
-            self.v[vd].lane[n] = if (unsigned) unsignedOut(self.hi[n], self.md[n]) else self.saturate(n, true, 0x8000, 0x7FFF);
-        }
+        const acc = self.accLoad().plus(.doubled(signedLanes(vs) * signedLanes(vt)));
+        self.accStore(acc);
+        self.v[vd].lane = if (unsigned) acc.unsignedMiddle() else acc.middle();
     }
 
     fn vmudl(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| self.accSet(n, (@as(u32, vs.lane[n]) * @as(u32, vt.lane[n])) >> 16);
+        self.accStore(.{ .low = (wideLanes(vs) * wideLanes(vt)) >> sixteen, .high = @splat(0) });
         self.v[vd] = loVec(self);
     }
 
     fn vmudm(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| self.accSet(n, @bitCast(@as(i64, @as(i32, asI16(vs.lane[n])) * @as(i32, vt.lane[n]))));
+        self.accStore(.extended(signedLanes(vs) * @as(I32, @bitCast(wideLanes(vt)))));
         self.v[vd] = mdVec(self);
     }
 
     fn vmudn(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| self.accSet(n, @bitCast(@as(i64, @as(i32, vs.lane[n]) * @as(i32, asI16(vt.lane[n])))));
+        self.accStore(.extended(@as(I32, @bitCast(wideLanes(vs))) * signedLanes(vt)));
         self.v[vd] = loVec(self);
     }
 
     fn vmudh(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const prod = @as(i64, asI16(vs.lane[n])) * @as(i64, asI16(vt.lane[n]));
-            self.accSet(n, @bitCast(prod << 16));
-            self.v[vd].lane[n] = self.saturate(n, true, 0x8000, 0x7FFF);
-        }
+        const acc = Acc.raised(signedLanes(vs) * signedLanes(vt));
+        self.accStore(acc);
+        self.v[vd].lane = acc.middle();
     }
 
     fn vmadh(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            // Product into bits 47:16 (same shift as vmudh). Signed i32 add of the high
-            // half used to panic when Paper Mario's title→file-select path saturated the acc.
-            const prod = @as(i64, asI16(vs.lane[n])) * @as(i64, asI16(vt.lane[n]));
-            self.accSet(n, self.accGet(n) +% @as(u64, @bitCast(prod << 16)));
-            self.v[vd].lane[n] = self.saturate(n, true, 0x8000, 0x7FFF);
-        }
+        // The product lands in bits 47:16 (same shift as vmudh) and the sum wraps at 48 bits.
+        const acc = self.accLoad().plus(.raised(signedLanes(vs) * signedLanes(vt)));
+        self.accStore(acc);
+        self.v[vd].lane = acc.middle();
     }
 
     fn vmadl(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const add = (@as(u32, vs.lane[n]) * @as(u32, vt.lane[n])) >> 16;
-            self.accSet(n, self.accGet(n) +% add);
-            self.v[vd].lane[n] = self.saturate(n, false, 0, 0xFFFF);
-        }
+        const acc = self.accLoad().plus(.{ .low = (wideLanes(vs) * wideLanes(vt)) >> sixteen, .high = @splat(0) });
+        self.accStore(acc);
+        self.v[vd].lane = acc.lowClamped();
     }
 
     fn vmadm(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const add: i64 = @as(i32, asI16(vs.lane[n])) * @as(i32, vt.lane[n]);
-            self.accSet(n, self.accGet(n) +% @as(u64, @bitCast(add)));
-            self.v[vd].lane[n] = self.saturate(n, true, 0x8000, 0x7FFF);
-        }
+        const acc = self.accLoad().plus(.extended(signedLanes(vs) * @as(I32, @bitCast(wideLanes(vt)))));
+        self.accStore(acc);
+        self.v[vd].lane = acc.middle();
     }
 
     fn vmadn(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const add: i64 = @as(i32, vs.lane[n]) * @as(i32, asI16(vt.lane[n]));
-            self.accSet(n, self.accGet(n) +% @as(u64, @bitCast(add)));
-            self.v[vd].lane[n] = self.saturate(n, false, 0, 0xFFFF);
-        }
+        const acc = self.accLoad().plus(.extended(@as(I32, @bitCast(wideLanes(vs))) * signedLanes(vt)));
+        self.accStore(acc);
+        self.v[vd].lane = acc.lowClamped();
     }
 
     fn vmulq(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
@@ -251,42 +248,37 @@ pub const Vu = struct {
     }
 
     fn vadd(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const result = asI16(vs.lane[n]) + asI16(vt.lane[n]) + @as(i32, @intCast(flag(self.vcol, n)));
-            self.lo[n] = @bitCast(@as(i16, @truncate(result)));
-            self.v[vd].lane[n] = clamp16(result);
-        }
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
+        const carry: I32 = @intCast(@as(U16, self.vcol) & @as(U16, @splat(1)));
+        const result = signedLanes(vs) + signedLanes(vt) + carry;
+        self.lo = lowHalf(result);
+        self.v[vd].lane = clampLanes(result);
+        self.vcol = @splat(0);
+        self.vcoh = @splat(0);
     }
 
     fn vsub(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const result = asI16(vs.lane[n]) - asI16(vt.lane[n]) - @as(i32, @intCast(flag(self.vcol, n)));
-            self.lo[n] = @bitCast(@as(i16, @truncate(result)));
-            self.v[vd].lane[n] = clamp16(result);
-        }
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
+        const carry: I32 = @intCast(@as(U16, self.vcol) & @as(U16, @splat(1)));
+        const result = signedLanes(vs) - signedLanes(vt) - carry;
+        self.lo = lowHalf(result);
+        self.v[vd].lane = clampLanes(result);
+        self.vcol = @splat(0);
+        self.vcoh = @splat(0);
     }
 
     fn vaddc(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const result = @as(u32, vs.lane[n]) + @as(u32, vt.lane[n]);
-            self.lo[n] = @truncate(result);
-            setFlag(&self.vcol, n, @intFromBool(result >> 16 != 0));
-        }
-        @memset(&self.vcoh, 0);
+        const sum = @as(U16, vs.lane) +% @as(U16, vt.lane);
+        self.lo = sum;
+        self.vcol = ones(sum < @as(U16, vs.lane));
+        self.vcoh = @splat(0);
         self.v[vd] = loVec(self);
     }
 
     fn vsubc(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const result = @as(u32, vs.lane[n]) -% @as(u32, vt.lane[n]);
-            self.lo[n] = @truncate(result);
-            setFlag(&self.vcol, n, @intFromBool(result >> 16 != 0));
-            setFlag(&self.vcoh, n, @intFromBool(@as(u16, @truncate(result)) != 0));
-        }
+        const a: U16 = vs.lane;
+        const b: U16 = vt.lane;
+        self.lo = a -% b;
+        self.vcol = ones(a < b);
+        self.vcoh = ones(a != b);
         self.v[vd] = loVec(self);
     }
 
@@ -313,149 +305,112 @@ pub const Vu = struct {
         }
     }
 
-    fn logic(self: *Vu, vd: usize, vs: Vec, vt: Vec, op: enum { @"and", nand, @"or", nor, xor, nxor }) void {
-        for (0..8) |n| {
-            const a = vs.lane[n];
-            const b = vt.lane[n];
-            self.lo[n] = switch (op) {
-                .@"and" => a & b,
-                .nand => ~(a & b),
-                .@"or" => a | b,
-                .nor => ~(a | b),
-                .xor => a ^ b,
-                .nxor => ~(a ^ b),
-            };
-        }
+    fn logic(self: *Vu, vd: usize, vs: Vec, vt: Vec, comptime op: enum { @"and", nand, @"or", nor, xor, nxor }) void {
+        const a: U16 = vs.lane;
+        const b: U16 = vt.lane;
+        self.lo = switch (op) {
+            .@"and" => a & b,
+            .nand => ~(a & b),
+            .@"or" => a | b,
+            .nor => ~(a | b),
+            .xor => a ^ b,
+            .nxor => ~(a ^ b),
+        };
         self.v[vd] = loVec(self);
     }
 
     fn vlt(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const take = asI16(vs.lane[n]) < asI16(vt.lane[n]) or (vs.lane[n] == vt.lane[n] and flag(self.vcol, n) == 1 and flag(self.vcoh, n) == 1);
-            setFlag(&self.vccl, n, @intFromBool(take));
-            self.lo[n] = if (take) vs.lane[n] else vt.lane[n];
-        }
-        @memset(&self.vcch, 0);
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
-        self.v[vd] = loVec(self);
+        const a: U16 = vs.lane;
+        const b: U16 = vt.lane;
+        const take = either(@as(I16, @bitCast(a)) < @as(I16, @bitCast(b)), both(a == b, both(set(self.vcol), set(self.vcoh))));
+        self.choose(vd, take, vs, vt);
     }
 
     fn veq(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const take = flag(self.vcoh, n) == 0 and vs.lane[n] == vt.lane[n];
-            setFlag(&self.vccl, n, @intFromBool(take));
-            self.lo[n] = if (take) vs.lane[n] else vt.lane[n];
-        }
-        @memset(&self.vcch, 0);
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
-        self.v[vd] = loVec(self);
+        const a: U16 = vs.lane;
+        const b: U16 = vt.lane;
+        const take = both(a == b, clear(self.vcoh));
+        self.choose(vd, take, vs, vt);
     }
 
     fn vne(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const take = vs.lane[n] != vt.lane[n] or flag(self.vcoh, n) == 1;
-            setFlag(&self.vccl, n, @intFromBool(take));
-            self.lo[n] = if (take) vs.lane[n] else vt.lane[n];
-        }
-        @memset(&self.vcch, 0);
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
-        self.v[vd] = loVec(self);
+        const a: U16 = vs.lane;
+        const b: U16 = vt.lane;
+        const take = either(a != b, set(self.vcoh));
+        self.choose(vd, take, vs, vt);
     }
 
     fn vge(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const equal = vs.lane[n] == vt.lane[n];
-            const take = asI16(vs.lane[n]) > asI16(vt.lane[n]) or (equal and (flag(self.vcol, n) == 0 or flag(self.vcoh, n) == 0));
-            setFlag(&self.vccl, n, @intFromBool(take));
-            self.lo[n] = if (take) vs.lane[n] else vt.lane[n];
-        }
-        @memset(&self.vcch, 0);
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
-        self.v[vd] = loVec(self);
+        const a: U16 = vs.lane;
+        const b: U16 = vt.lane;
+        const take = either(@as(I16, @bitCast(a)) > @as(I16, @bitCast(b)), both(a == b, either(clear(self.vcol), clear(self.vcoh))));
+        self.choose(vd, take, vs, vt);
     }
 
     fn vch(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const a = asI16(vs.lane[n]);
-            const b = asI16(vt.lane[n]);
-            if ((a ^ b) < 0) {
-                const result = a + b;
-                self.lo[n] = if (result <= 0) bitCastI16(-b) else vs.lane[n];
-                setFlag(&self.vccl, n, @intFromBool(result <= 0));
-                setFlag(&self.vcch, n, @intFromBool(b < 0));
-                setFlag(&self.vcol, n, 1);
-                setFlag(&self.vcoh, n, @intFromBool(result != 0 and vs.lane[n] != (vt.lane[n] ^ 0xFFFF)));
-                setFlag(&self.vce, n, @intFromBool(result == -1));
-            } else {
-                const result = a - b;
-                self.lo[n] = if (result >= 0) vt.lane[n] else vs.lane[n];
-                setFlag(&self.vccl, n, @intFromBool(b < 0));
-                setFlag(&self.vcch, n, @intFromBool(result >= 0));
-                setFlag(&self.vcol, n, 0);
-                setFlag(&self.vcoh, n, @intFromBool(result != 0 and vs.lane[n] != (vt.lane[n] ^ 0xFFFF)));
-                setFlag(&self.vce, n, 0);
-            }
-        }
+        const a = signedLanes(vs);
+        const b = signedLanes(vt);
+        const zero: I32 = @splat(0);
+        const opposite = (a ^ b) < zero;
+        const sum = a + b;
+        const gap = a - b;
+        const result = @select(i32, opposite, sum, gap);
+        const le = @select(bool, opposite, sum <= zero, b < zero);
+        const ge = @select(bool, opposite, b < zero, gap >= zero);
+        const flipped = lowHalf(-b);
+        const near = @select(u16, sum <= zero, flipped, @as(U16, vs.lane));
+        const far = @select(u16, gap >= zero, @as(U16, vt.lane), @as(U16, vs.lane));
+        self.lo = @select(u16, opposite, near, far);
+        self.vccl = ones(le);
+        self.vcch = ones(ge);
+        self.vcol = ones(opposite);
+        self.vcoh = ones(both(result != zero, @as(U16, vs.lane) != ~@as(U16, vt.lane)));
+        self.vce = ones(both(opposite, sum == @as(I32, @splat(-1))));
         self.v[vd] = loVec(self);
     }
 
     fn vcl(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            if (flag(self.vcol, n) == 1) {
-                if (flag(self.vcoh, n) == 1) {
-                    self.lo[n] = if (flag(self.vccl, n) == 1) bitNeg(vt.lane[n]) else vs.lane[n];
-                } else {
-                    const wide = @as(u32, vs.lane[n]) + @as(u32, vt.lane[n]);
-                    const sum: u16 = @truncate(wide);
-                    const carry = wide != sum;
-                    const take = if (flag(self.vce, n) == 1) sum == 0 or !carry else sum == 0 and !carry;
-                    setFlag(&self.vccl, n, @intFromBool(take));
-                    self.lo[n] = if (take) bitNeg(vt.lane[n]) else vs.lane[n];
-                }
-            } else if (flag(self.vcoh, n) == 1) {
-                self.lo[n] = if (flag(self.vcch, n) == 1) vt.lane[n] else vs.lane[n];
-            } else {
-                const take = @as(i32, vs.lane[n]) - @as(i32, vt.lane[n]) >= 0;
-                setFlag(&self.vcch, n, @intFromBool(take));
-                self.lo[n] = if (take) vt.lane[n] else vs.lane[n];
-            }
-        }
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
-        @memset(&self.vce, 0);
+        const a: U16 = vs.lane;
+        const b: U16 = vt.lane;
+        const none: U16 = @splat(0);
+        const opposite = set(self.vcol);
+        const sum = a +% b;
+        const zero = sum == none;
+        const no_carry = sum >= a;
+        const fresh_le = @select(bool, set(self.vce), either(zero, no_carry), both(zero, no_carry));
+        const le = @select(bool, both(opposite, clear(self.vcoh)), fresh_le, set(self.vccl));
+        const ge = @select(bool, both(clear(self.vcol), clear(self.vcoh)), a >= b, set(self.vcch));
+        self.lo = @select(u16, opposite, @select(u16, le, none -% b, a), @select(u16, ge, b, a));
+        self.vccl = ones(le);
+        self.vcch = ones(ge);
+        self.vcol = @splat(0);
+        self.vcoh = @splat(0);
+        self.vce = @splat(0);
         self.v[vd] = loVec(self);
     }
 
     fn vcr(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| {
-            const a = asI16(vs.lane[n]);
-            const b = asI16(vt.lane[n]);
-            if ((a ^ b) < 0) {
-                setFlag(&self.vcch, n, @intFromBool(b < 0));
-                const take = a + b + 1 <= 0;
-                setFlag(&self.vccl, n, @intFromBool(take));
-                self.lo[n] = if (take) ~vt.lane[n] else vs.lane[n];
-            } else {
-                setFlag(&self.vccl, n, @intFromBool(b < 0));
-                const take = a - b >= 0;
-                setFlag(&self.vcch, n, @intFromBool(take));
-                self.lo[n] = if (take) vt.lane[n] else vs.lane[n];
-            }
-        }
-        @memset(&self.vcol, 0);
-        @memset(&self.vcoh, 0);
-        @memset(&self.vce, 0);
+        const a = signedLanes(vs);
+        const b = signedLanes(vt);
+        const zero: I32 = @splat(0);
+        const opposite = (a ^ b) < zero;
+        const le = @select(bool, opposite, a + b < zero, b < zero);
+        const ge = @select(bool, opposite, b < zero, a >= b);
+        const near = @select(u16, le, ~@as(U16, vt.lane), @as(U16, vs.lane));
+        const far = @select(u16, ge, @as(U16, vt.lane), @as(U16, vs.lane));
+        self.lo = @select(u16, opposite, near, far);
+        self.vccl = ones(le);
+        self.vcch = ones(ge);
+        self.vcol = @splat(0);
+        self.vcoh = @splat(0);
+        self.vce = @splat(0);
         self.v[vd] = loVec(self);
     }
 
     fn vmrg(self: *Vu, vd: usize, vs: Vec, vt: Vec) void {
-        for (0..8) |n| self.lo[n] = if (flag(self.vccl, n) == 1) vs.lane[n] else vt.lane[n];
-        @memset(&self.vcoh, 0);
-        @memset(&self.vcol, 0);
+        self.lo = @select(u16, set(self.vccl), @as(U16, vs.lane), @as(U16, vt.lane));
+        self.vcoh = @splat(0);
+        self.vcol = @splat(0);
         self.v[vd] = loVec(self);
     }
 
@@ -537,13 +492,8 @@ pub const Vu = struct {
     }
 
     fn lqv(self: *Vu, dmem: []u8, vt: usize, base: u32, imm: i32, e: u32) void {
-        var address = base +% @as(u32, @bitCast(imm * 16));
-        const end = @min(16 + e - (address & 15), 16);
-        var offset = e;
-        while (offset < end) : (offset += 1) {
-            setByte(&self.v[vt], offset, readByte(dmem, address));
-            address +%= 1;
-        }
+        const address = base +% @as(u32, @bitCast(imm * 16));
+        self.copyIn(dmem, vt, address, e, @min(16 + e - (address & 15), 16));
     }
 
     fn lrv(self: *Vu, dmem: []u8, vt: usize, base: u32, imm: i32, e: u32) void {
@@ -744,6 +694,18 @@ pub const Vu = struct {
     }
 
     fn copyIn(self: *Vu, dmem: []u8, vt: usize, start_addr: u32, start: u32, end: u32) void {
+        const at = start_addr & 0xFFF;
+        if (end <= 16 and start < end and at + (end - start) <= 0x1000) {
+            var bytes = laneBytes(self.v[vt]);
+            switch (end - start) {
+                inline 2, 4, 8, 16 => |len| bytes[start..][0..len].* = dmem[at..][0..len].*,
+                else => |len| for (bytes[start..end], dmem[at..][0..len]) |*to, from| {
+                    to.* = from;
+                },
+            }
+            self.v[vt].lane = std.mem.bigToNative(U16, @bitCast(bytes));
+            return;
+        }
         var address = start_addr;
         var offset = start;
         while (offset < end) : (offset += 1) {
@@ -753,6 +715,18 @@ pub const Vu = struct {
     }
 
     fn copyOut(self: *Vu, dmem: []u8, vt: usize, start_addr: u32, start: u32, end: u32, shift: u32) void {
+        const at = start_addr & 0xFFF;
+        const from = start +% shift;
+        if (start < end and from + (end - start) <= 16 and at + (end - start) <= 0x1000) {
+            const bytes = laneBytes(self.v[vt]);
+            switch (end - start) {
+                inline 2, 4, 8, 16 => |len| dmem[at..][0..len].* = bytes[from..][0..len].*,
+                else => |len| for (dmem[at..][0..len], bytes[from..][0..len]) |*to, byte| {
+                    to.* = byte;
+                },
+            }
+            return;
+        }
         var address = start_addr;
         var offset = start;
         while (offset < end) : (offset += 1) {
@@ -771,17 +745,24 @@ pub const Vu = struct {
         self.lo[n] = @truncate(value);
     }
 
-    fn saturate(self: *const Vu, n: usize, middle: bool, negative: u16, positive: u16) u16 {
-        const hi: i16 = @bitCast(self.hi[n]);
-        const md: i16 = @bitCast(self.md[n]);
-        if (hi < 0) {
-            if (self.hi[n] != 0xFFFF) return negative;
-            if (md >= 0) return negative;
-        } else {
-            if (self.hi[n] != 0) return positive;
-            if (md < 0) return positive;
-        }
-        return if (middle) self.md[n] else self.lo[n];
+    fn accLoad(self: *const Vu) Acc {
+        return .{ .low = @as(U32, @intCast(@as(U16, self.md))) << sixteen | @as(U32, @intCast(@as(U16, self.lo))), .high = self.hi };
+    }
+
+    fn accStore(self: *Vu, acc: Acc) void {
+        self.hi = acc.high;
+        self.md = @as(U16, @intCast(acc.low >> sixteen));
+        self.lo = @as(U16, @truncate(acc.low));
+    }
+
+    /// Finish a compare: the taken lanes come from `vs`, and the flags it consumed clear.
+    fn choose(self: *Vu, vd: usize, take: Mask, vs: Vec, vt: Vec) void {
+        self.lo = @select(u16, take, @as(U16, vs.lane), @as(U16, vt.lane));
+        self.vccl = ones(take);
+        self.vcch = @splat(0);
+        self.vcol = @splat(0);
+        self.vcoh = @splat(0);
+        self.v[vd] = loVec(self);
     }
 
     fn packFlags(self: *const Vu, rd: u5) u16 {
@@ -838,46 +819,115 @@ fn mdVec(self: *const Vu) Vec {
     return .{ .lane = self.md };
 }
 
-fn broadcast(v: Vec, e: u32) Vec {
-    var out = v;
-    switch (e & 15) {
-        0, 1 => {},
-        2 => pair(&out, 0),
-        3 => pair(&out, 1),
-        4 => group(&out, 0),
-        5 => group(&out, 1),
-        6 => group(&out, 2),
-        7 => group(&out, 3),
-        else => {
-            const lane = v.lane[(e & 15) - 8];
-            out.lane = @splat(lane);
-        },
+/// Eight 48-bit accumulators.
+const Acc = struct {
+    low: U32,
+    high: U16,
+
+    /// A 32-bit product, sign-extended.
+    fn extended(product: I32) Acc {
+        return .{ .low = @bitCast(product), .high = signs(product) };
     }
-    return out;
+
+    /// Twice a 32-bit product. The doubled value needs 33 bits, so the sign comes from the product.
+    fn doubled(product: I32) Acc {
+        return .{ .low = @as(U32, @bitCast(product)) << @splat(1), .high = signs(product) };
+    }
+
+    /// A 32-bit product in bits 47:16.
+    fn raised(product: I32) Acc {
+        const raw: U32 = @bitCast(product);
+        return .{ .low = raw << sixteen, .high = @intCast(raw >> sixteen) };
+    }
+
+    fn plus(a: Acc, b: Acc) Acc {
+        const low = a.low +% b.low;
+        return .{ .low = low, .high = a.high +% b.high +% ones(low < b.low) };
+    }
+
+    /// Bits 47:16 as a signed number.
+    fn top(self: Acc) I32 {
+        return @bitCast(@as(U32, @intCast(self.high)) << sixteen | self.low >> sixteen);
+    }
+
+    fn middle(self: Acc) U16 {
+        return clampLanes(self.top());
+    }
+
+    fn lowClamped(self: Acc) U16 {
+        const value = self.top();
+        const under = value < @as(I32, @splat(-32768));
+        const over = value > @as(I32, @splat(32767));
+        const kept = @select(u16, over, @as(U16, @splat(0xFFFF)), @as(U16, @truncate(self.low)));
+        return @select(u16, under, @as(U16, @splat(0)), kept);
+    }
+
+    /// Zero below zero. The unit compares only the sign bits of the high and middle parts, so a larger overflow is not clamped.
+    fn unsignedMiddle(self: Acc) U16 {
+        const md: U16 = @intCast(self.low >> sixteen);
+        const zero: I16 = @splat(0);
+        const kept = @select(u16, @as(I16, @bitCast(self.high ^ md)) < zero, @as(U16, @splat(0xFFFF)), md);
+        return @select(u16, @as(I16, @bitCast(self.high)) < zero, @as(U16, @splat(0)), kept);
+    }
+
+    fn signs(product: I32) U16 {
+        return @truncate(@as(U32, @bitCast(product >> @splat(31))));
+    }
+};
+
+fn signedLanes(v: Vec) I32 {
+    return @as(I16, @bitCast(v.lane));
 }
 
-fn pair(v: *Vec, odd: u16) void {
-    v.lane[0] = v.lane[odd];
-    v.lane[1] = v.lane[odd];
-    v.lane[2] = v.lane[2 + odd];
-    v.lane[3] = v.lane[2 + odd];
-    v.lane[4] = v.lane[4 + odd];
-    v.lane[5] = v.lane[4 + odd];
-    v.lane[6] = v.lane[6 + odd];
-    v.lane[7] = v.lane[6 + odd];
+fn wideLanes(v: Vec) U32 {
+    return @as(U16, v.lane);
 }
 
-fn group(v: *Vec, which: usize) void {
-    const low = v.lane[which];
-    const high = v.lane[4 + which];
-    v.lane[0] = low;
-    v.lane[1] = low;
-    v.lane[2] = low;
-    v.lane[3] = low;
-    v.lane[4] = high;
-    v.lane[5] = high;
-    v.lane[6] = high;
-    v.lane[7] = high;
+fn lowHalf(value: I32) U16 {
+    return @truncate(@as(U32, @bitCast(value)));
+}
+
+fn clampLanes(value: I32) U16 {
+    return lowHalf(@max(@as(I32, @splat(-32768)), @min(@as(I32, @splat(32767)), value)));
+}
+
+fn ones(mask: Mask) U16 {
+    return @intFromBool(mask);
+}
+
+fn set(flags: [8]u16) Mask {
+    return @as(U16, flags) & @as(U16, @splat(1)) != @as(U16, @splat(0));
+}
+
+fn clear(flags: [8]u16) Mask {
+    return @as(U16, flags) & @as(U16, @splat(1)) == @as(U16, @splat(0));
+}
+
+fn both(a: Mask, b: Mask) Mask {
+    return @select(bool, a, b, @as(Mask, @splat(false)));
+}
+
+fn either(a: Mask, b: Mask) Mask {
+    return @select(bool, a, @as(Mask, @splat(true)), b);
+}
+
+/// The register as it lies in data memory.
+fn laneBytes(v: Vec) [16]u8 {
+    return @bitCast(std.mem.nativeToBig(U16, v.lane));
+}
+
+fn broadcast(v: Vec, e: u32) Vec {
+    const a: U16 = v.lane;
+    return .{ .lane = switch (@as(u4, @truncate(e))) {
+        0, 1 => a,
+        2 => @shuffle(u16, a, undefined, [8]i32{ 0, 0, 2, 2, 4, 4, 6, 6 }),
+        3 => @shuffle(u16, a, undefined, [8]i32{ 1, 1, 3, 3, 5, 5, 7, 7 }),
+        4 => @shuffle(u16, a, undefined, [8]i32{ 0, 0, 0, 0, 4, 4, 4, 4 }),
+        5 => @shuffle(u16, a, undefined, [8]i32{ 1, 1, 1, 1, 5, 5, 5, 5 }),
+        6 => @shuffle(u16, a, undefined, [8]i32{ 2, 2, 2, 2, 6, 6, 6, 6 }),
+        7 => @shuffle(u16, a, undefined, [8]i32{ 3, 3, 3, 3, 7, 7, 7, 7 }),
+        else => |lane| @splat(v.lane[lane - 8]),
+    } };
 }
 
 fn byteOf(v: Vec, index: u32) u8 {
@@ -910,14 +960,6 @@ fn asI16(value: u16) i32 {
     return @as(i16, @bitCast(value));
 }
 
-fn bitCastI16(value: i32) u16 {
-    return @bitCast(@as(i16, @truncate(value)));
-}
-
-fn bitNeg(value: u16) u16 {
-    return @bitCast(@as(i16, @truncate(-asI16(value))));
-}
-
 fn sext16(value: u16) u32 {
     return @bitCast(@as(i32, @as(i16, @bitCast(value))));
 }
@@ -942,12 +984,6 @@ fn flag(bits: [8]u16, n: usize) u32 {
 
 fn setFlag(bits: *[8]u16, n: usize, bit: u32) void {
     bits[n] = @truncate(bit & 1);
-}
-
-fn unsignedOut(hi: u16, md: u16) u16 {
-    if (@as(i16, @bitCast(hi)) < 0) return 0;
-    if ((hi ^ md) & 0x8000 != 0) return 0xFFFF;
-    return md;
 }
 
 fn leadingZeros(value: u32) u5 {

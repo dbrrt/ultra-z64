@@ -66,7 +66,7 @@ pub const Cpu = struct {
             switch (self.step(m)) {
                 .retired => {
                     self.cop0.retire();
-                    m.retirePi();
+                    m.retireTimers();
                     self.count -= 1;
                     if (!m.rsp.halted and !self.stopped) {
                         switch (m.rsp.step(m.rdram, &m.mi)) {
@@ -80,6 +80,241 @@ pub const Cpu = struct {
                 .stopped => {},
             }
         }
+    }
+
+    /// Run up to `limit` retired instructions and return how many retired.
+    /// Returns early when an instruction changes the length of the field, so the caller sees the new scanline at once.
+    /// The registers, memory, Count, Random, and interrupts match `run` called once per instruction.
+    pub fn burst(self: *Cpu, m: *Machine, limit: u32) u32 {
+        m.rsp.dpc = &m.rdp;
+        defer m.rsp.dpc = null;
+        var done: u32 = 0;
+        const field = m.vi.vsync;
+        while (done < limit and !self.stopped and m.vi.vsync == field) {
+            if (m.rsp.halted and !self.cop0.interruptReady()) {
+                const timer = self.cop0.untilTimer() - 1;
+                const room: u32 = @intCast(@min(limit - done, timer, m.quietTimers()));
+                const ran = self.quiet(m, room);
+                self.cop0.retireMany(ran);
+                m.retireQuiet(ran);
+                done += ran;
+                if (done == limit or self.stopped) return done;
+            }
+            const outcome = self.step(m);
+            if (outcome == .stopped) return done;
+            if (outcome == .retired) {
+                done += 1;
+                self.cop0.retire();
+                m.retireTimers();
+                if (!m.rsp.halted and !self.stopped) {
+                    if (m.rsp.step(m.rdram, &m.mi) == .stop) self.stopped = true;
+                    m.mi.sync(&self.cop0);
+                }
+            }
+            if (!m.rsp.halted and !self.stopped) {
+                if (!m.rsp.pullAhead(m.rdram, &m.mi, &m.rdp, 16)) self.stopped = true;
+                m.mi.sync(&self.cop0);
+            }
+        }
+        return done;
+    }
+
+    /// Up to `room` instructions that stay in RDRAM and the register files. No device, timer, or interrupt can change while this runs, so none is polled.
+    /// Stops in front of the first instruction it does not own. `step` runs that one.
+    fn quiet(self: *Cpu, m: *Machine, room: u32) u32 {
+        if (!tlb_mod.inKernel(self.cop0.status)) return 0;
+        const fpu = self.cop1Enabled();
+        const fr = self.cop0.status & (1 << 26) != 0;
+        const ram = m.rdram[0..m.size];
+        const r = &self.r;
+        r[0] = 0;
+        var n: u32 = 0;
+        var pc = self.pc;
+        var slot: ?Delay = self.delay;
+        if (slot) |pending| {
+            if (pending.execute and isBranchOrJump(pending.word)) return 0;
+        }
+        while (n < room) {
+            var word: u32 = undefined;
+            var next = pc +% 4;
+            if (slot) |pending| {
+                if (!pending.execute) {
+                    pc = pending.target;
+                    slot = null;
+                    continue;
+                }
+                word = pending.word;
+                next = pending.target;
+            } else {
+                word = ramWord(ram, pc) orelse break;
+            }
+            const op = word >> 26;
+            const a = r[rs(word)];
+            const b = r[rt(word)];
+            const extended = sext16(imm(word));
+            var go: ?Jump = null;
+            switch (op) {
+                0 => {
+                    const dest = rd(word);
+                    const low_a: u32 = @truncate(a);
+                    const low_b: u32 = @truncate(b);
+                    switch (word & 0x3F) {
+                        0x00 => r[dest] = sext32(low_b << sa(word)),
+                        0x02 => r[dest] = sext32(low_b >> sa(word)),
+                        0x03 => r[dest] = sext32(@bitCast(@as(i32, @bitCast(low_b)) >> sa(word))),
+                        0x04 => r[dest] = sext32(low_b << @as(u5, @truncate(a))),
+                        0x06 => r[dest] = sext32(low_b >> @as(u5, @truncate(a))),
+                        0x08 => go = .{ .target = a },
+                        0x09 => go = .{ .target = a, .link = dest },
+                        0x10 => r[dest] = self.hi,
+                        0x12 => r[dest] = self.lo,
+                        0x18 => self.multiply32(a, b, true),
+                        0x19 => self.multiply32(a, b, false),
+                        0x21 => r[dest] = sext32(low_a +% low_b),
+                        0x23 => r[dest] = sext32(low_a -% low_b),
+                        0x24 => r[dest] = a & b,
+                        0x25 => r[dest] = a | b,
+                        0x26 => r[dest] = a ^ b,
+                        0x27 => r[dest] = ~(a | b),
+                        0x2A => r[dest] = @intFromBool(signedLess(a, b)),
+                        0x2B => r[dest] = @intFromBool(a < b),
+                        0x2D => r[dest] = a +% b,
+                        else => {
+                            if (!self.settled(m, word, &pc, next, &slot, &n)) return n;
+                            continue;
+                        },
+                    }
+                    r[0] = 0;
+                },
+                2 => go = .{ .target = jumpTarget(pc, word) },
+                3 => go = .{ .target = jumpTarget(pc, word), .link = 31 },
+                4 => go = .when(pc, word, a == b, false),
+                5 => go = .when(pc, word, a != b, false),
+                6 => go = .when(pc, word, @as(i64, @bitCast(a)) <= 0, false),
+                7 => go = .when(pc, word, @as(i64, @bitCast(a)) > 0, false),
+                0x14 => go = .when(pc, word, a == b, true),
+                0x15 => {
+                    if (a != b) n += countUp(r, ram, pc, word, room - n);
+                    if (n == room) break;
+                    go = .when(pc, word, a != b, true);
+                },
+                0x16 => go = .when(pc, word, @as(i64, @bitCast(a)) <= 0, true),
+                0x17 => go = .when(pc, word, @as(i64, @bitCast(a)) > 0, true),
+                0x09 => r[rt(word)] = sext32(@truncate(a +% extended)),
+                0x0A => r[rt(word)] = @intFromBool(signedLess(a, extended)),
+                0x0B => r[rt(word)] = @intFromBool(a < extended),
+                0x0C => r[rt(word)] = a & imm(word),
+                0x0D => r[rt(word)] = a | imm(word),
+                0x0E => r[rt(word)] = a ^ imm(word),
+                0x0F => r[rt(word)] = sext32(@as(u32, imm(word)) << 16),
+                0x19 => r[rt(word)] = a +% extended,
+                0x20 => r[rt(word)] = sext8((ramBytes(ram, a +% extended, 1) orelse break)[0]),
+                0x21 => r[rt(word)] = sext16(std.mem.readInt(u16, ramBytes(ram, a +% extended, 2) orelse break, .big)),
+                0x23 => r[rt(word)] = sext32(std.mem.readInt(u32, ramBytes(ram, a +% extended, 4) orelse break, .big)),
+                0x24 => r[rt(word)] = (ramBytes(ram, a +% extended, 1) orelse break)[0],
+                0x25 => r[rt(word)] = std.mem.readInt(u16, ramBytes(ram, a +% extended, 2) orelse break, .big),
+                0x27 => r[rt(word)] = std.mem.readInt(u32, ramBytes(ram, a +% extended, 4) orelse break, .big),
+                0x37 => r[rt(word)] = std.mem.readInt(u64, ramBytes(ram, a +% extended, 8) orelse break, .big),
+                0x28 => {
+                    (ramBytes(ram, a +% extended, 1) orelse break)[0] = @truncate(b);
+                    self.link = null;
+                },
+                0x29 => {
+                    std.mem.writeInt(u16, ramBytes(ram, a +% extended, 2) orelse break, @truncate(b), .big);
+                    self.link = null;
+                },
+                0x2B => {
+                    std.mem.writeInt(u32, ramBytes(ram, a +% extended, 4) orelse break, @truncate(b), .big);
+                    self.link = null;
+                },
+                0x3F => {
+                    std.mem.writeInt(u64, ramBytes(ram, a +% extended, 8) orelse break, b, .big);
+                    self.link = null;
+                },
+                // Coprocessor 0 can read Count or unmask an interrupt.
+                0x10 => break,
+                0x2F => {},
+                0x11 => {
+                    if (!fpu) break;
+                    switch (self.cop1.exec(fr, word, b)) {
+                        .next => {},
+                        .gpr => |value| r[rt(word)] = value,
+                        .branch => |taken| go = .when(pc, word, taken.taken, taken.likely),
+                        .ri, .fpe => |_, tag| {
+                            self.pc = pc;
+                            self.delay = null;
+                            _ = self.enter(pc, next, slot != null, .{ .code = if (tag == .ri) .ri else .fpe });
+                            return n;
+                        },
+                    }
+                },
+                0x31 => {
+                    if (!fpu) break;
+                    self.cop1.write32(fr, rt(word), std.mem.readInt(u32, ramBytes(ram, a +% extended, 4) orelse break, .big));
+                },
+                0x35 => {
+                    if (!fpu) break;
+                    self.cop1.write64(fr, rt(word), std.mem.readInt(u64, ramBytes(ram, a +% extended, 8) orelse break, .big));
+                },
+                0x39 => {
+                    if (!fpu) break;
+                    std.mem.writeInt(u32, ramBytes(ram, a +% extended, 4) orelse break, self.cop1.bits32(fr, rt(word)), .big);
+                    self.link = null;
+                },
+                0x3D => {
+                    if (!fpu) break;
+                    std.mem.writeInt(u64, ramBytes(ram, a +% extended, 8) orelse break, self.cop1.bits64(fr, rt(word)), .big);
+                    self.link = null;
+                },
+                // A partial or linked access. The aligned word it touches has to be in RDRAM.
+                0x1A, 0x1B, 0x22, 0x26, 0x2A, 0x2C, 0x2D, 0x2E, 0x30, 0x34, 0x38, 0x3C => {
+                    if (ramBytes(ram, (a +% extended) & ~@as(u64, 7), 8) == null) break;
+                    if (!self.settled(m, word, &pc, next, &slot, &n)) return n;
+                    continue;
+                },
+                else => {
+                    if (!self.settled(m, word, &pc, next, &slot, &n)) return n;
+                    continue;
+                },
+            }
+            if (go) |jump_to| {
+                // A branch in a delay slot never gets here. The slot is checked when the branch is taken.
+                const slot_at = pc +% 4;
+                const slot_word = ramWord(ram, slot_at) orelse break;
+                if (jump_to.execute_slot and isBranchOrJump(slot_word)) break;
+                if (jump_to.link != 0) r[jump_to.link] = pc +% 8;
+                if (jump_to.target == pc and slot_word == 0 and jump_to.link == 0 and room - n >= 2) {
+                    // A branch to itself over a no-op waits for an interrupt. None can arrive before `room` runs out.
+                    n += (room - n) & ~@as(u32, 1);
+                    continue;
+                }
+                slot = .{ .word = if (jump_to.execute_slot) slot_word else 0, .at = slot_at, .target = jump_to.target, .execute = jump_to.execute_slot };
+                pc = slot_at;
+                n += 1;
+                continue;
+            }
+            r[0] = 0;
+            slot = null;
+            pc = next;
+            n += 1;
+        }
+        self.pc = pc;
+        self.delay = slot;
+        return n;
+    }
+
+    /// Hand one instruction of a quiet run to `execute` and take the registers back. False ends the run: the instruction raised or stopped.
+    fn settled(self: *Cpu, m: *Machine, word: u32, pc: *u64, next: u64, slot: *?Delay, n: *u32) bool {
+        const in_slot = slot.* != null;
+        self.pc = pc.*;
+        self.delay = null;
+        if (self.execute(m, word, pc.*, next, in_slot) != .retired) return false;
+        n.* += 1;
+        if (self.stopped) return false;
+        pc.* = self.pc;
+        slot.* = self.delay;
+        if (self.delay) |pending| return !(pending.execute and isBranchOrJump(pending.word));
+        return true;
     }
 
     fn step(self: *Cpu, m: *Machine) Outcome {
@@ -790,6 +1025,57 @@ pub const Cpu = struct {
         };
     }
 };
+
+/// A branch or jump that a quiet run has decided. Link 0 writes nothing.
+const Jump = struct {
+    target: u64,
+    execute_slot: bool = true,
+    link: u5 = 0,
+
+    fn when(pc: u64, word: u32, taken: bool, likely: bool) Jump {
+        return .{
+            .target = if (taken) branchTarget(pc, imm(word)) else pc +% 8,
+            .execute_slot = taken or !likely,
+        };
+    }
+};
+
+/// The bytes of an aligned kseg0 or kseg1 address inside RDRAM. Null for a device, a mapped page, or a misaligned address.
+inline fn ramBytes(ram: []u8, addr: u64, comptime len: u32) ?*[len]u8 {
+    const high: u32 = @truncate(addr >> 32);
+    const low: u32 = @truncate(addr);
+    if (high +% 1 > 1 or low >> 30 != 2 or low & (len - 1) != 0) return null;
+    const at = low & 0x1FFFFFFF;
+    if (@as(u64, at) + len > ram.len) return null;
+    return ram[at..][0..len];
+}
+
+inline fn ramWord(ram: []u8, addr: u64) ?u32 {
+    return std.mem.readInt(u32, ramBytes(ram, addr, 4) orelse return null, .big);
+}
+
+/// `slt f, s, l` / `bnel f, r0, -2` / `addiu s, s, 1` counts s up to l and touches nothing else. An idle thread that measures load sits in it for half a frame.
+/// At the taken branch, step over the turns that leave the branch still taken. Returns the instructions those turns retire.
+fn countUp(r: *[32]u64, ram: []u8, pc: u64, word: u32, room: u32) u32 {
+    if (imm(word) != 0xFFFE or rt(word) != 0) return 0;
+    const flag = rs(word);
+    const test_word = ramWord(ram, pc -% 4) orelse return 0;
+    if (test_word >> 26 != 0 or test_word & 0x3F != 0x2A or rd(test_word) != flag) return 0;
+    const counter = rs(test_word);
+    const bound = rt(test_word);
+    if (counter == 0 or counter == flag or counter == bound or bound == flag) return 0;
+    const add_word = ramWord(ram, pc +% 4) orelse return 0;
+    if (add_word != (0x09 << 26) | (@as(u32, counter) << 21) | (@as(u32, counter) << 16) | 1) return 0;
+    const from: i64 = @bitCast(r[counter]);
+    if (from != @as(i32, @truncate(from))) return 0;
+    const to: i64 = @min(@as(i64, @bitCast(r[bound])), std.math.maxInt(i32));
+    if (to - 1 <= from) return 0;
+    const turns: u32 = @intCast(@min(to - 1 - from, room / 3));
+    if (turns == 0) return 0;
+    r[counter] = @bitCast(from + turns);
+    r[flag] = 1;
+    return turns * 3;
+}
 
 fn readRam(bytes: []const u8) u64 {
     return switch (bytes.len) {
@@ -2395,4 +2681,75 @@ test "schoolbook multiply returns the high half" {
     const mins = multiplySigned(0x8000000000000000, 0x8000000000000000);
     try std.testing.expectEqual(@as(u64, 0x4000000000000000), mins.hi);
     try std.testing.expectEqual(@as(u64, 0), mins.lo);
+}
+
+/// Run the same program one instruction at a time and in bursts of `chunk`, and compare everything the program can see.
+fn expectBurstMatches(program: []const u32, compare: u32, chunk: u32, total: u32) !void {
+    var slow = try fresh();
+    defer slow.deinit();
+    var fast = try fresh();
+    defer fast.deinit();
+    for ([_]*Machine{ &slow, &fast }) |m| {
+        installTimerHandler(m);
+        for (program, 0..) |word, index| std.mem.writeInt(u32, m.rdram[0x1000 + index * 4 ..][0..4], word, .big);
+        m.cpu.pc = 0x80001000;
+        m.cpu.cop0.status = 1 | (1 << 15);
+        m.cpu.cop0.compare = compare;
+        m.cpu.cop0.wired = 5;
+        m.cpu.r[16] = 40;
+        m.cpu.r[17] = 0x80002000;
+    }
+    var done: u32 = 0;
+    while (done < total) {
+        const want = @min(chunk, total - done);
+        var ran: u32 = 0;
+        while (ran < want) ran += fast.cpu.burst(&fast, want - ran);
+        while (slow.cpu.cop0.count < fast.cpu.cop0.count) slow.cpu.run(&slow, 1);
+        done += want;
+        try std.testing.expectEqual(slow.cpu.cop0, fast.cpu.cop0);
+        try std.testing.expectEqualSlices(u64, &slow.cpu.r, &fast.cpu.r);
+        try std.testing.expectEqual(slow.cpu.pc, fast.cpu.pc);
+        try std.testing.expectEqual(slow.cpu.delay, fast.cpu.delay);
+        try std.testing.expectEqual(slow.cpu.link, fast.cpu.link);
+    }
+    try std.testing.expectEqualSlices(u8, slow.rdram, fast.rdram);
+}
+
+test "a burst matches single steps through loops, slots, and the timer" {
+    const count_up = [_]u32{
+        encI(9, 0, 3, 0), // addiu r3, r0, 0
+        encI(9, 3, 3, 1), // addiu r3, r3, 1
+        encR(3, 16, 2, 0, 0x2A), // slt r2, r3, r16
+        encI(0x15, 2, 0, 0xFFFE), // bnel r2, r0, -2
+        encI(9, 3, 3, 1), // addiu r3, r3, 1
+        encI(0x2B, 17, 3, 0), // sw r3, 0(r17)
+        encI(0x23, 17, 4, 0), // lw r4, 0(r17)
+        encI(4, 0, 0, 0xFFF8), // beq r0, r0, start
+        encR(5, 4, 5, 0, 0x21), // addu r5, r5, r4
+    };
+    const wait = [_]u32{
+        encI(9, 6, 6, 1), // addiu r6, r6, 1
+        encI(4, 0, 0, 0xFFFF), // beq r0, r0, self
+        0,
+    };
+    for ([_]u32{ 1, 2, 3, 7, 32, 500 }) |chunk| {
+        for ([_]u32{ 50, 51, 52, 53 }) |compare| {
+            try expectBurstMatches(&count_up, compare, chunk, 700);
+            try expectBurstMatches(&wait, compare, chunk, 200);
+        }
+    }
+}
+
+test "many retires at once leave the same Count and Random" {
+    for ([_]u64{ 0, 5, 30, 31 }) |wired| {
+        for ([_]u64{ 0, 4, 5, 17, 31 }) |random| {
+            for ([_]u32{ 0, 1, 2, 26, 27, 33, 100 }) |retires| {
+                var one = cop0_mod.Cop0{ .count = 0xFFFFFFF0, .compare = 0x8000, .wired = wired, .random = random };
+                var many = one;
+                for (0..retires) |_| one.retire();
+                many.retireMany(retires);
+                try std.testing.expectEqual(one, many);
+            }
+        }
+    }
 }

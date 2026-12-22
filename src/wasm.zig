@@ -69,17 +69,14 @@ export fn step(budget: u32) i32 {
     shedAudio(live);
     applyPad(live);
     var left = budget;
-    while (left > 0) : (left -= 1) {
+    while (left > 0) {
         if (live.machine.cpu.stopped) return 0;
-        const before = live.machine.cpu.cop0.count;
-        live.machine.cpu.run(&live.machine, 1);
-        if (!live.machine.rsp.halted and !live.machine.cpu.stopped) {
-            if (!live.machine.rsp.pullAhead(live.machine.rdram, &live.machine.mi, &live.machine.rdp, 16)) live.machine.cpu.stopped = true;
-            live.machine.mi.sync(&live.machine.cpu.cop0);
-        }
-        if (live.machine.cpu.cop0.count == before) continue;
-        live.into_line += 1;
-        if (live.into_line < vi_mod.Vi.lineInstructions(live.machine.vi.vsync) or live.machine.vi.vsync == 0) continue;
+        const length = vi_mod.Vi.lineInstructions(live.machine.vi.vsync);
+        const room = if (live.machine.vi.vsync == 0) left else @max(length -| live.into_line, 1);
+        const ran = live.machine.cpu.burst(&live.machine, @min(left, room));
+        left -= ran;
+        live.into_line +|= ran;
+        if (ran == 0 or live.machine.vi.vsync == 0 or live.into_line < vi_mod.Vi.lineInstructions(live.machine.vi.vsync)) continue;
         live.into_line = 0;
         live.machine.vi.line += 1;
         if (live.machine.vi.vsync != 0 and live.machine.vi.line >= live.machine.vi.vsync) {

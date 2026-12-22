@@ -68,6 +68,19 @@ pub const Rsp = struct {
         defer self.dpc = saved;
         var left = steps;
         while (left > 0 and !self.halted and !self.stopped) : (left -= 1) {
+            if (self.delay == null and !self.sstep) {
+                // The common case of `step`: no pending slot and no single step.
+                switch (self.execute(rdram, mi, self.fetch(self.pc))) {
+                    .next => self.pc = (self.pc +% 4) & 0xFFC,
+                    .branch => |go| self.arm(go),
+                    .stop => {
+                        self.stopped = true;
+                        return false;
+                    },
+                }
+                if (self.sstep) self.halted = true;
+                continue;
+            }
             if (self.step(rdram, mi) == .stop) return false;
         }
         return true;
@@ -420,7 +433,7 @@ pub const Rsp = struct {
         return @as(u32, @bitCast(base +% off)) & 0xFFC;
     }
 
-    fn load(self: *Rsp, base: u5, dest: u5, imm: u16, n: u32, signed: bool) Flow {
+    fn load(self: *Rsp, base: u5, dest: u5, imm: u16, comptime n: u32, comptime signed: bool) Flow {
         var raw = self.readWrap(self.get(base) +% sext16(imm), n);
         if (signed and n < 4) {
             const shift: u5 = @intCast(32 - n * 8);
@@ -430,7 +443,7 @@ pub const Rsp = struct {
         return .next;
     }
 
-    fn store(self: *Rsp, base: u5, src: u5, imm: u16, n: u32) Flow {
+    fn store(self: *Rsp, base: u5, src: u5, imm: u16, comptime n: u32) Flow {
         self.writeWrap(self.get(base) +% sext16(imm), self.get(src), n);
         return .next;
     }
@@ -440,14 +453,18 @@ pub const Rsp = struct {
         return .next;
     }
 
-    fn readWrap(self: *const Rsp, addr: u32, n: u32) u32 {
+    inline fn readWrap(self: *const Rsp, addr: u32, comptime n: u32) u32 {
+        const at = addr & 0xFFF;
+        if (at <= bank_bytes - n) return std.mem.readInt(std.meta.Int(.unsigned, n * 8), self.dmem[at..][0..n], .big);
         var value: u32 = 0;
         var i: u32 = 0;
         while (i < n) : (i += 1) value = (value << 8) | self.dmem[(addr +% i) & 0xFFF];
         return value;
     }
 
-    fn writeWrap(self: *Rsp, addr: u32, value: u32, n: u32) void {
+    inline fn writeWrap(self: *Rsp, addr: u32, value: u32, comptime n: u32) void {
+        const at = addr & 0xFFF;
+        if (at <= bank_bytes - n) return std.mem.writeInt(std.meta.Int(.unsigned, n * 8), self.dmem[at..][0..n], @truncate(value), .big);
         var i: u32 = 0;
         while (i < n) : (i += 1) {
             const shift: u5 = @intCast((n - 1 - i) * 8);
@@ -476,8 +493,12 @@ pub const Rsp = struct {
         var ram_cursor: u32 = ram0;
         row = 0;
         while (row < rows) : (row += 1) {
-            var i: u32 = 0;
-            while (i < row_bytes) : (i += 1) {
+            if (sp_cursor + row_bytes <= bank_bytes) {
+                const near = mem[sp_cursor..][0..row_bytes];
+                const far = rdram[ram_cursor..][0..row_bytes];
+                if (to_sp) @memcpy(near, far) else @memcpy(far, near);
+            } else for (0..row_bytes) |step_at| {
+                const i: u32 = @intCast(step_at);
                 const sp_i: u32 = (sp_cursor +% i) & 0xFFF;
                 const ram_i: usize = ram_cursor + i;
                 if (to_sp) mem[sp_i] = rdram[ram_i] else rdram[ram_i] = mem[sp_i];

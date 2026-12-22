@@ -645,6 +645,7 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
     const want_persp = (self.modes & (@as(u64, 1) << 51)) != 0;
     const persp = want_persp and (compare_z or tile.format != 2 or tile.size != 0);
     const flat = primRgb(self);
+    const mixer = Mixer.of(self);
     var y: i32 = y0;
     // XH, XM, and the attributes are valid at the fractional yh. XL is valid at the fractional ym.
     // Step them onto the integer scanline so a shared edge covers the same pixels in both triangles.
@@ -814,7 +815,7 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
                         break :blk gameTexel(self, next, shiftTexel(ss, next.shift_s), shiftTexel(tt, next.shift_t)) orelse texel;
                     } else texel;
                     const rgb = if (self.combine_set)
-                        mixedColor(self, texel orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, texel1 orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, shade)
+                        mixedColor(self, &mixer, texel orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, texel1 orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, shade)
                     else if (texel) |got| (if (shaded) modulate(got, shade) else got) else shade;
                     // Bit 0 is the alpha compare. Bit 12 is coverage-from-alpha: a clear texel is not painted, so a sprite keeps the picture behind it.
                     if (rejectsClear(self.modes, rgb.a, textured and tile.format != 4)) continue;
@@ -987,10 +988,7 @@ fn divShift(numer: i64, comptime shift: u6, denom: i64, floor: bool) i64 {
 
 /// One pixel to the right adds the slope exactly. The 16.16 step divides out, so the running value matches `along`.
 fn satAdd(value: i64, delta: i64) i64 {
-    const sum: i128 = @as(i128, value) + delta;
-    if (sum > std.math.maxInt(i64)) return std.math.maxInt(i64);
-    if (sum < std.math.minInt(i64)) return std.math.minInt(i64);
-    return @intCast(sum);
+    return value +| delta;
 }
 
 /// Attribute at the left of pixel x. The coefficient is valid on the major edge, whose fraction is kept.
@@ -1061,47 +1059,50 @@ fn shiftPos(pos: TexPos, shift: u4) TexPos {
     return .{ .i = index, .f = @intCast(moved - index * 256) };
 }
 
-fn blendChan(a: u8, b: u8, f: u8) u8 {
-    const v = @as(u16, a) * (@as(u16, 256) - f) + @as(u16, b) * f;
-    return @intCast(v >> 8);
-}
-
-fn blendRgb(a: Rgb, b: Rgb, f: u8) Rgb {
-    return .{
-        .r = blendChan(a.r, b.r, f),
-        .g = blendChan(a.g, b.g, f),
-        .b = blendChan(a.b, b.b, f),
-        .a = blendChan(a.a, b.a, f),
-    };
-}
-
 /// Bilinear sample. A point sample leaves a hard edge between texel rows, which reads as a horizontal line across the face.
 fn sampleFiltered(self: *const Rdp, tile: Tile, s: TexPos, t: TexPos, filt: u2) ?Rgb {
     const ss = shiftPos(s, tile.shift_s);
     const tt = shiftPos(t, tile.shift_t);
     const sf: u8 = if (filt == 3) 128 else ss.f;
     const tf: u8 = if (filt == 3) 128 else tt.f;
-    if (tile.format == 0 and tile.size == 2) {
-        const c00 = rgba16Texel(self, tile, ss.i, tt.i) orelse return null;
-        if (sf == 0 and tf == 0) return c00;
-        const c10 = rgba16Texel(self, tile, ss.i + 1, tt.i) orelse c00;
-        const c01 = rgba16Texel(self, tile, ss.i, tt.i + 1) orelse c00;
-        const c11 = rgba16Texel(self, tile, ss.i + 1, tt.i + 1) orelse c10;
-        return blendRgb(blendRgb(c00, c10, sf), blendRgb(c01, c11, sf), tf);
-    }
-    const c00 = gameTexel(self, tile, ss.i, tt.i) orelse return null;
-    if (sf == 0 and tf == 0) return c00;
-    const c10 = gameTexel(self, tile, ss.i + 1, tt.i) orelse c00;
-    const c01 = gameTexel(self, tile, ss.i, tt.i + 1) orelse c00;
-    const c11 = gameTexel(self, tile, ss.i + 1, tt.i + 1) orelse c10;
-    return blendRgb(blendRgb(c00, c10, sf), blendRgb(c01, c11, sf), tf);
+    // Neighbors share a row or a column, so each wrap or clamp is worked out once. An axis has no index only when the tile is empty.
+    const t0 = tileIndex(tt.i, tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return null;
+    const s0 = tileIndex(ss.i, tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return null;
+    if (sf == 0 and tf == 0) return decodeTexel(self, tile, s0, t0);
+    const t1 = tileIndex(tt.i + 1, tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return null;
+    const s1 = tileIndex(ss.i + 1, tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return null;
+    // The formats game meshes use pick their decoder once for the four texels.
+    return switch (@as(u5, tile.format) << 2 | tile.size) {
+        inline 0 << 2 | 2, 2 << 2 | 0, 2 << 2 | 1, 3 << 2 | 0, 3 << 2 | 1, 3 << 2 | 2, 4 << 2 | 0, 4 << 2 | 1 => |kind| blk: {
+            var fixed = tile;
+            fixed.format = kind >> 2;
+            fixed.size = kind & 3;
+            break :blk blendFour(self, fixed, s0, s1, t0, t1, sf, tf);
+        },
+        else => blendFour(self, tile, s0, s1, t0, t1, sf, tf),
+    };
 }
 
-fn rgba16Texel(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
-    const tt = tileIndex(t, tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return null;
-    const ss = tileIndex(s, tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return null;
-    const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
-    return rgba16(pix);
+inline fn blendFour(self: *const Rdp, tile: Tile, s0: i32, s1: i32, t0: i32, t1: i32, sf: u8, tf: u8) ?Rgb {
+    const c00 = texelAt(self, tile, s0, t0) orelse return null;
+    const c10 = texelAt(self, tile, s1, t0) orelse c00;
+    const c01 = texelAt(self, tile, s0, t1) orelse c00;
+    const c11 = texelAt(self, tile, s1, t1) orelse c10;
+    // Both blends as one row of four channels.
+    const Wide = @Vector(4, u16);
+    const eight: @Vector(4, u4) = @splat(8);
+    const far_s: Wide = @splat(sf);
+    const near_s = @as(Wide, @splat(256)) - far_s;
+    const far_t: Wide = @splat(tf);
+    const near_t = @as(Wide, @splat(256)) - far_t;
+    const top = (channels(c00) * near_s + channels(c10) * far_s) >> eight;
+    const low = (channels(c01) * near_s + channels(c11) * far_s) >> eight;
+    const out: [4]u8 = @as(@Vector(4, u8), @intCast((top * near_t + low * far_t) >> eight));
+    return .{ .r = out[0], .g = out[1], .b = out[2], .a = out[3] };
+}
+
+fn channels(c: Rgb) @Vector(4, u16) {
+    return .{ c.r, c.g, c.b, c.a };
 }
 
 fn rgba16(pix: u16) Rgb {
@@ -1200,8 +1201,7 @@ fn factor(self: *const Rdp, mux: u32, channel: u8, texel: Rgb, texel1: Rgb, shad
     return channel;
 }
 
-fn evalCycle(self: *const Rdp, second: bool, texel: Rgb, texel1: Rgb, shade: Rgb, combined: Rgb) Rgb {
-    const inn = cycleIn(self.combine, second);
+fn evalCycle(self: *const Rdp, inn: *const CycleIn, texel: Rgb, texel1: Rgb, shade: Rgb, combined: Rgb) Rgb {
     const a = colorOf(self, if (inn.a >= 8) 31 else inn.a, texel, texel1, shade, combined);
     const b = colorOf(self, if (inn.b >= 8) 31 else inn.b, texel, texel1, shade, combined);
     const c = colorOf(self, inn.c, texel, texel1, shade, combined);
@@ -1218,12 +1218,26 @@ fn evalCycle(self: *const Rdp, second: bool, texel: Rgb, texel1: Rgb, shade: Rgb
     };
 }
 
-fn mixedColor(self: *const Rdp, texel: Rgb, texel1: Rgb, shade: Rgb) Rgb {
-    const two = @as(u2, @truncate(self.modes >> 52)) == 1;
+/// The combiner word split into its inputs. A primitive decodes it once, not once per pixel.
+const Mixer = struct {
+    first: CycleIn,
+    second: CycleIn,
+    two: bool,
+
+    fn of(self: *const Rdp) Mixer {
+        return .{
+            .first = cycleIn(self.combine, false),
+            .second = cycleIn(self.combine, true),
+            .two = @as(u2, @truncate(self.modes >> 52)) == 1,
+        };
+    }
+};
+
+fn mixedColor(self: *const Rdp, mixer: *const Mixer, texel: Rgb, texel1: Rgb, shade: Rgb) Rgb {
     var combined = Rgb{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    if (two) combined = evalCycle(self, false, texel, texel1, shade, combined);
+    if (mixer.two) combined = evalCycle(self, &mixer.first, texel, texel1, shade, combined);
     // The second cycle keeps the primitive tile. OoT's second cycle multiplies the first result by shade and does not read TEXEL1.
-    return evalCycle(self, true, texel, texel1, shade, combined);
+    return evalCycle(self, &mixer.second, texel, texel1, shade, combined);
 }
 
 fn modulate(texel: Rgb, shade: Rgb) Rgb {
@@ -1263,7 +1277,7 @@ fn rectShade(self: *const Rdp) Rgb {
 }
 
 /// Apply the combiner to a rectangle texel. Without a combine word the texel is painted as-is.
-fn rectPixel(self: *const Rdp, texel: Rgb) Rgb {
+fn rectPixel(self: *const Rdp, mixer: *const Mixer, texel: Rgb) Rgb {
     if (!self.combine_set) return texel;
     // Exact modulate-by-primitive word keeps the historical >> 8 channel scale.
     if (self.combine == combine_mod and self.prim_set) {
@@ -1274,7 +1288,7 @@ fn rectPixel(self: *const Rdp, texel: Rgb) Rgb {
             .a = texel.a,
         };
     }
-    return mixedColor(self, texel, texel, rectShade(self));
+    return mixedColor(self, mixer, texel, texel, rectShade(self));
 }
 
 fn shiftTexel(coord: i32, shift: u4) i32 {
@@ -1607,6 +1621,7 @@ fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const bpp: u32 = if (wide) 4 else 2;
     const has_alpha = tile.format != 4;
     if (!try fits(self, bounds, bpp, rdram.len)) return error.Refused;
+    const mixer = Mixer.of(self);
     var y = bounds.uly;
     while (y <= bounds.lry) : (y += 1) {
         var x = bounds.ulx;
@@ -1624,7 +1639,7 @@ fn copy(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
             if (!nearer(self, x, y, rdram)) continue;
             const texel = taken(self, tile, texelS(flip, s0, x, y, bounds, s_step), texelT(flip, t0, x, y, bounds)) orelse return error.Refused;
             // Copy mode ignores the combiner and writes the texel.
-            const rgb = if (@as(u2, @truncate(self.modes >> 52)) == 2) texel else rectPixel(self, texel);
+            const rgb = if (@as(u2, @truncate(self.modes >> 52)) == 2) texel else rectPixel(self, &mixer, texel);
             if (rejectsClear(self.modes, rgb.a, has_alpha)) continue;
             const at = dest(self, x, y, bpp, rdram.len).?;
             writeRgb(self.modes, rgb, rdram, at, wide);
@@ -1657,6 +1672,7 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const wide = self.color_size == 3;
     const bpp: u32 = if (wide) 4 else 2;
     if (!try fits(self, bounds, bpp, rdram.len)) return error.Refused;
+    const mixer = Mixer.of(self);
     var y = bounds.uly;
     while (y <= bounds.lry) : (y += 1) {
         var x = bounds.ulx;
@@ -1671,7 +1687,7 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
             const t_coord = shiftTexel(((t_raw << 5) + down * dtdy) >> 10, tile.shift_t);
             const texel = gameTexel(self, tile, s_coord, t_coord) orelse continue;
             // Copy mode ignores the combiner and writes the texel.
-            const rgb = if (cycle == 2) texel else rectPixel(self, texel);
+            const rgb = if (cycle == 2) texel else rectPixel(self, &mixer, texel);
             if (rejectsClear(self.modes, rgb.a, has_alpha)) continue;
             const at = dest(self, x, y, bpp, rdram.len) orelse continue;
             writeRgb(self.modes, rgb, rdram, at, wide);
@@ -1692,6 +1708,11 @@ fn taken(self: *const Rdp, tile: Tile, s: i32, t: i32) ?Rgb {
 }
 
 fn decodeTexel(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
+    return texelAt(self, tile, ss, tt);
+}
+
+/// Inline so a caller that knows the format keeps only that decoder.
+inline fn texelAt(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
     if (tile.format == 0 and tile.size == 2) {
         const pix = fetch16(&self.tmem, tile, ss, tt) orelse return null;
         return rgba16(pix);
@@ -1818,14 +1839,11 @@ fn texelT(flip: bool, t0: i32, x: i32, y: i32, bounds: Bounds) i32 {
 }
 
 fn fits(self: *const Rdp, bounds: Bounds, bpp: u32, len: usize) Error!bool {
-    var y = bounds.uly;
-    while (y <= bounds.lry) : (y += 1) {
-        var x = bounds.ulx;
-        while (x <= bounds.lrx) : (x += 1) {
-            if (!inside(self, x, y)) continue;
-            if (dest(self, x, y, bpp, len) == null) return error.Refused;
-        }
-    }
+    // Addresses grow with x and y, so the last visible pixel decides for all of them.
+    const x = @min(bounds.lrx, edge(self.scissor_lrx, true));
+    const y = @min(bounds.lry, edge(self.scissor_lry, true) - 1);
+    if (x < @max(bounds.ulx, edge(self.scissor_ulx, false)) or y < @max(bounds.uly, edge(self.scissor_uly, false))) return true;
+    if (dest(self, x, y, bpp, len) == null) return error.Refused;
     return true;
 }
 
@@ -3331,9 +3349,9 @@ test "alpha mux 6 multiplies by the primitive lod fraction" {
     const texel = Rgb{ .r = 0, .g = 0, .b = 0, .a = 0 };
     const texel1 = Rgb{ .r = 20, .g = 30, .b = 40, .a = 255 };
     const shade = Rgb{ .r = 255, .g = 255, .b = 255, .a = 255 };
-    try std.testing.expectEqual(@as(u8, 0), mixedColor(&machine, texel, texel1, shade).a);
+    try std.testing.expectEqual(@as(u8, 0), mixedColor(&machine, &.of(&machine), texel, texel1, shade).a);
     machine.prim_lod = 128;
-    const faded = mixedColor(&machine, texel, texel1, shade).a;
+    const faded = mixedColor(&machine, &.of(&machine), texel, texel1, shade).a;
     try std.testing.expect(faded > 120 and faded < 136);
 }
 
@@ -3343,17 +3361,17 @@ test "one cycle multiplies the texel by the shade and shade alone ignores it" {
     const texel = Rgb{ .r = 255, .g = 0, .b = 0, .a = 255 };
     const shade = Rgb{ .r = 128, .g = 0, .b = 0, .a = 255 };
     machine.combine = (@as(u64, 0xFC) << 56) | (@as(u64, 1) << 37) | (@as(u64, 4) << 32) | (@as(u64, 15) << 24) | (@as(u64, 7) << 6);
-    const mixed = mixedColor(&machine, texel, texel, shade);
+    const mixed = mixedColor(&machine, &.of(&machine), texel, texel, shade);
     try std.testing.expectEqual(@as(u8, 127), mixed.r);
     try std.testing.expectEqual(@as(u8, 0), mixed.g);
     machine.combine = (@as(u64, 0xFC) << 56) | (@as(u64, 15) << 37) | (@as(u64, 31) << 32) | (@as(u64, 15) << 24) | (@as(u64, 4) << 6);
     const blue = Rgb{ .r = 0, .g = 0, .b = 255, .a = 255 };
-    const alone = mixedColor(&machine, texel, texel, blue);
+    const alone = mixedColor(&machine, &.of(&machine), texel, texel, blue);
     try std.testing.expectEqual(@as(u8, 0), alone.r);
     try std.testing.expectEqual(@as(u8, 255), alone.b);
     machine.combine = combine_env;
     machine.env_g = 255;
-    const green = mixedColor(&machine, texel, texel, shade);
+    const green = mixedColor(&machine, &.of(&machine), texel, texel, shade);
     try std.testing.expectEqual(@as(u8, 0), green.r);
     try std.testing.expectEqual(@as(u8, 255), green.g);
 }
@@ -3444,11 +3462,11 @@ test "shade alpha keeps the texel instead of black" {
     m.rdp.combine = (@as(u64, 1) << 37) | (@as(u64, 11) << 32) | (@as(u64, 15) << 24) | (@as(u64, 7) << 6);
     const red = Rgb{ .r = 200, .g = 10, .b = 20, .a = 255 };
     const lit = Rgb{ .r = 255, .g = 255, .b = 255, .a = 255 };
-    const kept = mixedColor(&m.rdp, red, red, lit);
+    const kept = mixedColor(&m.rdp, &.of(&m.rdp), red, red, lit);
     try std.testing.expect(kept.r > 190);
     try std.testing.expect(kept.g < 20);
     const unlit = Rgb{ .r = 255, .g = 255, .b = 255, .a = 0 };
-    const blank = mixedColor(&m.rdp, red, red, unlit);
+    const blank = mixedColor(&m.rdp, &.of(&m.rdp), red, red, unlit);
     try std.testing.expectEqual(@as(u8, 0), blank.r);
 }
 
