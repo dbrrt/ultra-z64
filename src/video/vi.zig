@@ -118,10 +118,12 @@ pub const Vi = struct {
         var y: u32 = 0;
         while (y < geo.height) : (y += 1) {
             const src_y = sourceLine(self.vscale, y);
-            var x: u32 = 0;
-            while (x < geo.width) : (x += 1) {
-                const at: usize = self.origin + (src_y * geo.width + x) * bpp;
-                out[y * geo.width + x] = if (bpp == 4) rgba32(rdram[at..][0..4]) else rgba16(stdRead16(rdram[at..][0..2]));
+            const row = rdram[self.origin + src_y * geo.width * bpp ..][0 .. geo.width * bpp];
+            const shown = out[y * geo.width ..][0..geo.width];
+            if (bpp == 4) {
+                for (shown, 0..) |*pixel, x| pixel.* = rgba32(row[x * 4 ..][0..4]);
+            } else {
+                for (shown, 0..) |*pixel, x| pixel.* = rgba16(stdRead16(row[x * 2 ..][0..2]));
             }
         }
         return count;
@@ -135,21 +137,18 @@ fn sourceLine(vscale: u32, y: u32) u32 {
     return (y * scale) >> 10;
 }
 
+/// Plain shifts and masks, so a row of these becomes vector code.
 fn rgba16(pixel: u16) Rgba {
     return .{
-        .r = expand5(@truncate(pixel >> 11)),
-        .g = expand5(@truncate(pixel >> 6)),
-        .b = expand5(@truncate(pixel >> 1)),
-        .a = if (pixel & 1 == 0) 0 else 255,
+        .r = @truncate((pixel >> 8 & 0xF8) | (pixel >> 13)),
+        .g = @truncate((pixel >> 3 & 0xF8) | (pixel >> 8 & 7)),
+        .b = @truncate((pixel << 2 & 0xF8) | (pixel >> 3 & 7)),
+        .a = @truncate(0 -% (pixel & 1)),
     };
 }
 
 fn rgba32(bytes: []const u8) Rgba {
     return .{ .r = bytes[0], .g = bytes[1], .b = bytes[2], .a = bytes[3] };
-}
-
-fn expand5(value: u5) u8 {
-    return (@as(u8, value) << 3) | (@as(u8, value) >> 2);
 }
 
 fn stdRead16(bytes: *const [2]u8) u16 {

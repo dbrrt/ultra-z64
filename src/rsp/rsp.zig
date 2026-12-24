@@ -23,9 +23,42 @@ const Branch = struct { target: u32, nullify: bool };
 const Flow = union(enum) { next, stop, branch: Branch };
 const Delay = struct { word: u32, target: u32, nullify: bool };
 
+/// One instruction word with its handler chosen. `raw` is the word as it lies in instruction memory, so a write to that memory is noticed when the word is next run.
+const Plan = struct { raw: u32 = 0, word: u32 = 0, kind: u8 = kind_special };
+
+// A kind is a flat handler number: the primary opcode, or a base plus the field that picks the operation.
+const kind_special: u8 = 0x40;
+const kind_vector: u8 = 0x80;
+const kind_vector_load: u8 = 0xC0;
+const kind_vector_store: u8 = 0xD0;
+const kind_vector_move: u8 = 0xE0;
+/// Anything rare, and anything that can halt or stop. `execute` runs it.
+const kind_other: u8 = 0xFF;
+
+fn planned(raw: u32) Plan {
+    const word = std.mem.bigToNative(u32, raw);
+    const op: u8 = @intCast(word >> 26);
+    const kind: u8 = switch (op) {
+        0 => switch (word & 0x3F) {
+            0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x20...0x27, 0x2A, 0x2B => |funct| kind_special + @as(u8, @intCast(funct)),
+            else => kind_other,
+        },
+        2...7, 8...0x0F, 0x20, 0x21, 0x23, 0x24, 0x25, 0x28, 0x29, 0x2B => op,
+        0x12 => if (word & (1 << 25) != 0) kind_vector + @as(u8, @intCast(word & 0x3F)) else kind_vector_move,
+        0x32, 0x3A => blk: {
+            const which: u8 = @truncate(word >> 11 & 31);
+            if (which > 11) break :blk kind_other;
+            break :blk (if (op == 0x32) kind_vector_load else kind_vector_store) + which;
+        },
+        else => kind_other,
+    };
+    return .{ .raw = raw, .word = word, .kind = kind };
+}
+
 pub const Rsp = struct {
-    dmem: [bank_bytes]u8 = @splat(0),
-    imem: [bank_bytes]u8 = @splat(0),
+    // Aligned so that a vector or an instruction word never crosses a cache line.
+    dmem: [bank_bytes]u8 align(64) = @splat(0),
+    imem: [bank_bytes]u8 align(64) = @splat(0),
     r: [32]u32 = @splat(0),
     pc: u32 = 0,
     halted: bool = true,
@@ -45,6 +78,7 @@ pub const Rsp = struct {
     stopped: bool = false,
     dpc: ?*rdp_mod.Rdp = null,
     vu: vu_mod.Vu = .{},
+    plans: [bank_bytes / 4]Plan = @splat(.{}),
 
     pub fn run(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi, count: u32) u32 {
         var left = count;
@@ -63,27 +97,164 @@ pub const Rsp = struct {
 
     /// The graphics task starts after its list is built. Matching the main processor one instruction at a time ends the frame in the middle of that list, so the rest of the model is never drawn.
     pub fn pullAhead(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi, dpc: *rdp_mod.Rdp, steps: u32) bool {
+        _ = self.pull(rdram, mi, dpc, steps, false);
+        return !self.stopped;
+    }
+
+    /// Run up to `steps` and return how many were taken. With `watch`, end after an instruction that changes the pending interrupts. A stop counts the instruction that stopped.
+    pub fn pull(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi, dpc: *rdp_mod.Rdp, steps: u32, watch: bool) u32 {
+        const pending = mi.pending;
         const saved = self.dpc;
         self.dpc = dpc;
         defer self.dpc = saved;
         var left = steps;
-        while (left > 0 and !self.halted and !self.stopped) : (left -= 1) {
-            if (self.delay == null and !self.sstep) {
-                // The common case of `step`: no pending slot and no single step.
-                switch (self.execute(rdram, mi, self.fetch(self.pc))) {
-                    .next => self.pc = (self.pc +% 4) & 0xFFC,
-                    .branch => |go| self.arm(go),
-                    .stop => {
-                        self.stopped = true;
-                        return false;
-                    },
-                }
-                if (self.sstep) self.halted = true;
+        while (left > 0 and !self.halted and !self.stopped and !(watch and mi.pending != pending)) {
+            // A single step and a slot whose word changed under it are rare. `step` runs those.
+            if (self.sstep or (if (self.delay) |slot| slot.nullify or slot.word != self.fetch(self.pc) else false)) {
+                _ = self.step(rdram, mi);
+                left -= 1;
                 continue;
             }
-            if (self.step(rdram, mi) == .stop) return false;
+            left = self.sprint(rdram, mi, left);
+            if (self.stopped) left -= 1;
         }
-        return true;
+        return steps - left;
+    }
+
+    /// Run until `steps` run out, the processor halts or stops, single step turns on, or the pending interrupts change. Returns the steps left. The state afterwards matches `step` called once per instruction.
+    fn sprint(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi, steps: u32) u32 {
+        const r = &self.r;
+        // Register 0 reads as zero here without a test. The stored word comes back at the end.
+        const kept = r[0];
+        r[0] = 0;
+        defer r[0] = kept;
+        const pending = mi.pending;
+        var left = steps;
+        var pc = self.pc;
+        var next = (pc +% 4) & 0xFFC;
+        var in_slot = false;
+        if (self.delay) |slot| {
+            next = slot.target;
+            in_slot = true;
+            self.delay = null;
+        }
+        while (left > 0) {
+            const plan = &self.plans[pc >> 2];
+            const raw: u32 = @bitCast(self.imem[pc..][0..4].*);
+            if (plan.raw != raw) plan.* = planned(raw);
+            const word = plan.word;
+            const a = r[rs(word)];
+            const b = r[rt(word)];
+            const imm = immediate(word);
+            const amount: u5 = @truncate(word >> 6);
+            const dest = rd(word);
+            var go: Branch = undefined;
+            branch: {
+                switch (plan.kind) {
+                    kind_special + 0x00 => r[dest] = b << amount,
+                    kind_special + 0x02 => r[dest] = b >> amount,
+                    kind_special + 0x03 => r[dest] = sra(b, amount),
+                    kind_special + 0x04 => r[dest] = b << @as(u5, @truncate(a)),
+                    kind_special + 0x06 => r[dest] = b >> @as(u5, @truncate(a)),
+                    kind_special + 0x07 => r[dest] = sra(b, @truncate(a)),
+                    kind_special + 0x08 => {
+                        go = .{ .target = a & 0xFFC, .nullify = false };
+                        break :branch;
+                    },
+                    kind_special + 0x20, kind_special + 0x21 => r[dest] = a +% b,
+                    kind_special + 0x22, kind_special + 0x23 => r[dest] = a -% b,
+                    kind_special + 0x24 => r[dest] = a & b,
+                    kind_special + 0x25 => r[dest] = a | b,
+                    kind_special + 0x26 => r[dest] = a ^ b,
+                    kind_special + 0x27 => r[dest] = ~(a | b),
+                    kind_special + 0x2A => r[dest] = @intFromBool(@as(i32, @bitCast(a)) < @as(i32, @bitCast(b))),
+                    kind_special + 0x2B => r[dest] = @intFromBool(a < b),
+                    2, 3 => {
+                        if (plan.kind == 3 and !in_slot) r[31] = (pc +% 8) & 0xFFC;
+                        go = .{ .target = jumpTarget(word), .nullify = false };
+                        break :branch;
+                    },
+                    4...7 => {
+                        const take = switch (plan.kind) {
+                            4 => a == b,
+                            5 => a != b,
+                            6 => @as(i32, @bitCast(a)) <= 0,
+                            else => @as(i32, @bitCast(a)) > 0,
+                        };
+                        go = .{ .target = if (take) (pc +% 4 +% (sext16(imm) << 2)) & 0xFFC else (pc +% 8) & 0xFFC, .nullify = false };
+                        break :branch;
+                    },
+                    8, 9 => r[rt(word)] = a +% sext16(imm),
+                    0x0A => r[rt(word)] = @intFromBool(@as(i32, @bitCast(a)) < @as(i32, @bitCast(sext16(imm)))),
+                    0x0B => r[rt(word)] = @intFromBool(a < sext16(imm)),
+                    0x0C => r[rt(word)] = a & imm,
+                    0x0D => r[rt(word)] = a | imm,
+                    0x0E => r[rt(word)] = a ^ imm,
+                    0x0F => r[rt(word)] = @as(u32, imm) << 16,
+                    0x20 => r[rt(word)] = @bitCast(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(self.readWrap(a +% sext16(imm), 1))))))),
+                    0x21 => r[rt(word)] = sext16(@truncate(self.readWrap(a +% sext16(imm), 2))),
+                    0x23 => r[rt(word)] = self.readWrap(a +% sext16(imm), 4),
+                    0x24 => r[rt(word)] = self.readWrap(a +% sext16(imm), 1),
+                    0x25 => r[rt(word)] = self.readWrap(a +% sext16(imm), 2),
+                    0x28 => self.writeWrap(a +% sext16(imm), b, 1),
+                    0x29 => self.writeWrap(a +% sext16(imm), b, 2),
+                    0x2B => self.writeWrap(a +% sext16(imm), b, 4),
+                    inline kind_vector...kind_vector + 0x3F => |kind| if (self.vu.operate(kind - kind_vector, word)) return self.halt(pc, left),
+                    inline kind_vector_load...kind_vector_load + 11 => |kind| self.vu.load(kind - kind_vector_load, &self.dmem, r, word),
+                    inline kind_vector_store...kind_vector_store + 11 => |kind| self.vu.store(kind - kind_vector_store, &self.dmem, r, word),
+                    kind_vector_move => if (self.vu.move(r, word)) return self.halt(pc, left),
+                    else => {
+                        if (in_slot and isBranch(word)) return self.halt(pc, left);
+                        self.pc = pc;
+                        switch (self.execute(rdram, mi, word)) {
+                            .next => {},
+                            .stop => return self.halt(pc, left),
+                            .branch => |taken| {
+                                go = .{ .target = taken.target & 0xFFC, .nullify = taken.nullify };
+                                break :branch;
+                            },
+                        }
+                        if (self.halted or self.sstep or mi.pending != pending) {
+                            if (self.sstep) self.halted = true;
+                            self.pc = next;
+                            return left - 1;
+                        }
+                    },
+                }
+                r[0] = 0;
+                left -= 1;
+                in_slot = false;
+                pc = next;
+                next = (pc +% 4) & 0xFFC;
+                continue;
+            }
+            if (in_slot) return self.halt(pc, left);
+            left -= 1;
+            pc = next;
+            next = go.target;
+            in_slot = true;
+            if (go.nullify) {
+                if (left == 0) {
+                    self.delay = .{ .word = self.fetch(pc), .target = next, .nullify = true };
+                    self.pc = pc;
+                    return 0;
+                }
+                // The skipped slot still takes its step.
+                left -= 1;
+                in_slot = false;
+                pc = next;
+                next = (pc +% 4) & 0xFFC;
+            }
+        }
+        if (in_slot) self.delay = .{ .word = self.fetch(pc), .target = next, .nullify = false };
+        self.pc = pc;
+        return 0;
+    }
+
+    fn halt(self: *Rsp, pc: u32, left: u32) u32 {
+        self.pc = pc;
+        self.stopped = true;
+        return left;
     }
 
     pub fn step(self: *Rsp, rdram: []u8, mi: *mi_mod.Mi) Retire {

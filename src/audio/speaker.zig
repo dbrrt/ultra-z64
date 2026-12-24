@@ -51,6 +51,10 @@ pub const Mode = enum(u8) { stereo, mono, left, right, off };
 const State = struct {
     ring: [ring_len]u8 = undefined,
     used: usize = 0,
+    /// Samples a second in the ring.
+    hz: u32 = 44100,
+    /// Silence plays until the ring holds the cushion again.
+    holding: bool = true,
     mode: Mode = .stereo,
     queue: ?*anyopaque = null,
     rate: u32 = 0,
@@ -58,6 +62,15 @@ const State = struct {
 
 var state: State = .{};
 var gate: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+
+/// The cartridge makes samples exactly as fast as the device plays them, so a ring that ran dry would stay near empty and crackle at every late frame. Three fields of sound absorb one.
+const cushion_ms = 50;
+/// Sound further behind the picture than this is shortened.
+const limit_ms = 200;
+
+fn bytesFor(hz: u32, ms: u32) usize {
+    return @as(usize, hz) * ms / 1000 * 4;
+}
 
 fn lock() void {
     _ = std.c.pthread_mutex_lock(&gate);
@@ -79,14 +92,19 @@ pub fn setMode(next: Mode) void {
     lock();
     defer unlock();
     state.mode = next;
-    if (next == .off) state.used = 0;
+    if (next == .off) empty();
 }
 
 pub fn reset() void {
     if (!hosted) return;
     lock();
     defer unlock();
+    empty();
+}
+
+fn empty() void {
     state.used = 0;
+    state.holding = true;
 }
 
 /// `samples` are big-endian 16-bit stereo. `period` is the AI sample period.
@@ -97,6 +115,9 @@ pub fn submit(samples: []const u8, period: u32) void {
     unlock();
     if (!playing) return;
     const rate = rateOf(period);
+    lock();
+    state.hz = rate;
+    unlock();
     ensure(rate);
     var at: usize = 0;
     while (at + 4 <= samples.len) {
@@ -162,11 +183,13 @@ fn fill(_: ?*anyopaque, queue: ?*anyopaque, buffer: *Buffer) callconv(.c) void {
     _ = AudioQueueEnqueueBuffer(live, buffer, 0, null);
 }
 
-/// Move queued samples into `dst`, folded for the chosen mode. A short ring leaves silence at the end.
+/// Move queued samples into `dst`, folded for the chosen mode. A short ring leaves silence at the end and then fills its cushion before it plays again.
 fn take(dst: []u8) void {
     lock();
     const playing = state.mode;
-    const n = if (playing != .off) @min(state.used, dst.len) else 0;
+    if (state.holding and state.used >= bytesFor(state.hz, cushion_ms)) state.holding = false;
+    const n = if (playing != .off and !state.holding) @min(state.used, dst.len) else 0;
+    if (n < dst.len) state.holding = true;
     if (n != 0) {
         @memcpy(dst[0..n], state.ring[0..n]);
         const rest = state.used - n;
@@ -194,6 +217,11 @@ fn push(bytes: []const u8) void {
     }
     @memcpy(state.ring[state.used..][0..bytes.len], bytes);
     state.used += bytes.len;
+    if (state.used > bytesFor(state.hz, limit_ms)) {
+        const keep = bytesFor(state.hz, 2 * cushion_ms);
+        std.mem.copyForwards(u8, state.ring[0..keep], state.ring[state.used - keep .. state.used]);
+        state.used = keep;
+    }
 }
 
 fn silence(buffer: *Buffer) void {
@@ -240,6 +268,35 @@ test "stereo samples become little endian" {
     var dst: [4]u8 = undefined;
     swapPairs(&dst, &src);
     try std.testing.expectEqualSlices(u8, &.{ 0x34, 0x12, 0xCD, 0xAB }, &dst);
+}
+
+test "a dry ring waits for its cushion and a long one is shortened" {
+    const saved = state;
+    defer state = saved;
+    state = .{ .hz = 32000 };
+    const cushion = bytesFor(32000, cushion_ms);
+    try std.testing.expectEqual(@as(usize, 6400), cushion);
+    const tone: [2048]u8 = @splat(0x11);
+    var out: [2048]u8 = undefined;
+    // Three chunks are short of the cushion, so nothing plays and nothing is lost.
+    for (0..3) |_| push(&tone);
+    take(&out);
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    try std.testing.expectEqual(@as(usize, 3 * 2048), state.used);
+    push(&tone);
+    for (0..4) |_| {
+        take(&out);
+        try std.testing.expect(std.mem.allEqual(u8, &out, 0x11));
+    }
+    // Dry: the cushion starts over.
+    take(&out);
+    push(&tone);
+    take(&out);
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    try std.testing.expectEqual(@as(usize, 2048), state.used);
+    for (0..20) |_| push(&tone);
+    try std.testing.expect(state.used <= bytesFor(32000, limit_ms));
+    try std.testing.expectEqual(@as(usize, 0), state.used % 4);
 }
 
 fn pair(left: i16, right: i16) [4]u8 {

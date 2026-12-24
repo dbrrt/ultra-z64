@@ -10,18 +10,44 @@ const I32 = @Vector(8, i32);
 const Mask = @Vector(8, bool);
 const sixteen: @Vector(8, u5) = @splat(16);
 
-pub const Vec = struct { lane: [8]u16 = @splat(0) };
+pub const Vec = struct {
+    lane: [8]u16 = @splat(0),
+
+    /// Replace one lane and write the register whole. A narrow store makes the next wide load of the register wait for it.
+    inline fn insert(self: *Vec, index: usize, value: u16) void {
+        self.blend(@splat(value), lane_masks[index]);
+    }
+
+    inline fn blend(self: *Vec, value: U16, mask: U16) void {
+        self.lane = (@as(U16, self.lane) & ~mask) | (value & mask);
+    }
+};
+
+const lane_masks: [8]U16 = masks(1);
+const pair_masks: [4]U16 = masks(2);
+const half_masks: [2]U16 = masks(4);
+
+/// Masks that each select one aligned group of `len` lanes.
+fn masks(comptime len: usize) [8 / len]U16 {
+    var out: [8 / len]U16 = undefined;
+    for (&out, 0..) |*mask, group| {
+        var lanes: [8]u16 = @splat(0);
+        for (lanes[group * len ..][0..len]) |*lane| lane.* = 0xFFFF;
+        mask.* = lanes;
+    }
+    return out;
+}
 
 pub const Vu = struct {
-    v: [32]Vec = @splat(.{}),
-    hi: [8]u16 = @splat(0),
-    md: [8]u16 = @splat(0),
-    lo: [8]u16 = @splat(0),
-    vcol: [8]u16 = @splat(0),
-    vcoh: [8]u16 = @splat(0),
-    vccl: [8]u16 = @splat(0),
-    vcch: [8]u16 = @splat(0),
-    vce: [8]u16 = @splat(0),
+    v: [32]Vec align(64) = @splat(.{}),
+    hi: [8]u16 align(16) = @splat(0),
+    md: [8]u16 align(16) = @splat(0),
+    lo: [8]u16 align(16) = @splat(0),
+    vcol: [8]u16 align(16) = @splat(0),
+    vcoh: [8]u16 align(16) = @splat(0),
+    vccl: [8]u16 align(16) = @splat(0),
+    vcch: [8]u16 align(16) = @splat(0),
+    vce: [8]u16 align(16) = @splat(0),
     divin: u16 = 0,
     divout: u16 = 0,
     divdp: bool = false,
@@ -34,7 +60,7 @@ pub const Vu = struct {
         return self.move(gpr, word);
     }
 
-    fn move(self: *Vu, gpr: *[32]u32, word: u32) bool {
+    pub fn move(self: *Vu, gpr: *[32]u32, word: u32) bool {
         const which = (word >> 21) & 31;
         const rt: u5 = @truncate(word >> 16);
         const vs: u5 = @truncate(word >> 11);
@@ -67,14 +93,20 @@ pub const Vu = struct {
     }
 
     fn compute(self: *Vu, word: u32) bool {
+        switch (@as(u6, @truncate(word))) {
+            inline else => |funct| return self.operate(funct, word),
+        }
+    }
+
+    /// One vector operation chosen at compile time. True for a reserved encoding.
+    pub inline fn operate(self: *Vu, comptime funct: u6, word: u32) bool {
         const e: u32 = (word >> 21) & 15;
-        const vt: usize = (word >> 16) & 31;
         const vs: usize = (word >> 11) & 31;
         const vd: usize = (word >> 6) & 31;
         const de: usize = (word >> 11) & 7;
-        const vte = broadcast(self.v[vt], e);
+        const vte = broadcast(&self.v[(word >> 16) & 31], e);
         const source = self.v[vs];
-        switch (word & 0x3F) {
+        switch (funct) {
             0x00 => self.vmulf(vd, source, vte, false),
             0x01 => self.vmulf(vd, source, vte, true),
             0x02 => self.vrnd(vd, vs, vte, false),
@@ -124,46 +156,56 @@ pub const Vu = struct {
         return false;
     }
 
-    fn memop(self: *Vu, dmem: []u8, gpr: *[32]u32, word: u32, store: bool) bool {
+    fn memop(self: *Vu, dmem: []u8, gpr: *[32]u32, word: u32, writing: bool) bool {
+        switch (@as(u5, @truncate(word >> 11))) {
+            inline 0...11 => |kind| if (writing) self.store(kind, dmem, gpr, word) else self.load(kind, dmem, gpr, word),
+            else => return true,
+        }
+        return false;
+    }
+
+    pub inline fn load(self: *Vu, comptime kind: u5, dmem: []u8, gpr: *const [32]u32, word: u32) void {
         const vt: usize = (word >> 16) & 31;
-        const kind: u32 = (word >> 11) & 31;
         const e: u32 = (word >> 7) & 15;
         const imm: i32 = @as(i7, @bitCast(@as(u7, @truncate(word))));
         const base = gprBase(gpr, word);
-        if (store) {
-            switch (kind) {
-                0 => self.sbv(dmem, vt, base, imm, e),
-                1 => self.ssv(dmem, vt, base, imm, e),
-                2 => self.slv(dmem, vt, base, imm, e),
-                3 => self.sdv(dmem, vt, base, imm, e),
-                4 => self.sqv(dmem, vt, base, imm, e),
-                5 => self.srv(dmem, vt, base, imm, e),
-                6 => self.spv(dmem, vt, base, imm, e),
-                7 => self.suv(dmem, vt, base, imm, e),
-                8 => self.shv(dmem, vt, base, imm, e),
-                9 => self.sfv(dmem, vt, base, imm, e),
-                10 => self.swv(dmem, vt, base, imm, e),
-                11 => self.stv(dmem, vt, base, imm, e),
-                else => return true,
-            }
-        } else {
-            switch (kind) {
-                0 => self.lbv(dmem, vt, base, imm, e),
-                1 => self.lsv(dmem, vt, base, imm, e),
-                2 => self.llv(dmem, vt, base, imm, e),
-                3 => self.ldv(dmem, vt, base, imm, e),
-                4 => self.lqv(dmem, vt, base, imm, e),
-                5 => self.lrv(dmem, vt, base, imm, e),
-                6 => self.lpv(dmem, vt, base, imm, e),
-                7 => self.luv(dmem, vt, base, imm, e),
-                8 => self.lhv(dmem, vt, base, imm, e),
-                9 => self.lfv(dmem, vt, base, imm, e),
-                10 => self.lwv(dmem, vt, base, imm, e),
-                11 => self.ltv(dmem, vt, base, imm, e),
-                else => return true,
-            }
+        switch (kind) {
+            0 => self.lbv(dmem, vt, base, imm, e),
+            1 => self.lsv(dmem, vt, base, imm, e),
+            2 => self.llv(dmem, vt, base, imm, e),
+            3 => self.ldv(dmem, vt, base, imm, e),
+            4 => self.lqv(dmem, vt, base, imm, e),
+            5 => self.lrv(dmem, vt, base, imm, e),
+            6 => self.lpv(dmem, vt, base, imm, e),
+            7 => self.luv(dmem, vt, base, imm, e),
+            8 => self.lhv(dmem, vt, base, imm, e),
+            9 => self.lfv(dmem, vt, base, imm, e),
+            10 => self.lwv(dmem, vt, base, imm, e),
+            11 => self.ltv(dmem, vt, base, imm, e),
+            else => comptime unreachable,
         }
-        return false;
+    }
+
+    pub inline fn store(self: *Vu, comptime kind: u5, dmem: []u8, gpr: *const [32]u32, word: u32) void {
+        const vt: usize = (word >> 16) & 31;
+        const e: u32 = (word >> 7) & 15;
+        const imm: i32 = @as(i7, @bitCast(@as(u7, @truncate(word))));
+        const base = gprBase(gpr, word);
+        switch (kind) {
+            0 => self.sbv(dmem, vt, base, imm, e),
+            1 => self.ssv(dmem, vt, base, imm, e),
+            2 => self.slv(dmem, vt, base, imm, e),
+            3 => self.sdv(dmem, vt, base, imm, e),
+            4 => self.sqv(dmem, vt, base, imm, e),
+            5 => self.srv(dmem, vt, base, imm, e),
+            6 => self.spv(dmem, vt, base, imm, e),
+            7 => self.suv(dmem, vt, base, imm, e),
+            8 => self.shv(dmem, vt, base, imm, e),
+            9 => self.sfv(dmem, vt, base, imm, e),
+            10 => self.swv(dmem, vt, base, imm, e),
+            11 => self.stv(dmem, vt, base, imm, e),
+            else => comptime unreachable,
+        }
     }
 
     fn vmulf(self: *Vu, vd: usize, vs: Vec, vt: Vec, unsigned: bool) void {
@@ -415,7 +457,7 @@ pub const Vu = struct {
     }
 
     fn vmov(self: *Vu, vd: usize, de: usize, vt: Vec) void {
-        self.v[vd].lane[de] = vt.lane[de];
+        self.v[vd].insert(de, vt.lane[de]);
         self.lo = vt.lane;
     }
 
@@ -455,14 +497,14 @@ pub const Vu = struct {
         self.divdp = false;
         self.divout = @truncate(bits >> 16);
         self.lo = vt.lane;
-        self.v[vd].lane[de] = @truncate(bits);
+        self.v[vd].insert(de, @truncate(bits));
     }
 
     fn vrcph(self: *Vu, vd: usize, de: usize, vt: Vec, e: u32) void {
         self.lo = vt.lane;
         self.divdp = true;
         self.divin = vt.lane[e & 7];
-        self.v[vd].lane[de] = self.divout;
+        self.v[vd].insert(de, self.divout);
     }
 
     fn vrsqh(self: *Vu, vd: usize, de: usize, vt: Vec, e: u32) void {
@@ -696,6 +738,24 @@ pub const Vu = struct {
     fn copyIn(self: *Vu, dmem: []u8, vt: usize, start_addr: u32, start: u32, end: u32) void {
         const at = start_addr & 0xFFF;
         if (end <= 16 and start < end and at + (end - start) <= 0x1000) {
+            const reg = &self.v[vt];
+            // An aligned group of lanes goes in whole.
+            switch (end - start) {
+                2 => if (start & 1 == 0) return reg.insert(start >> 1, std.mem.readInt(u16, dmem[at..][0..2], .big)),
+                4 => if (start & 3 == 0) {
+                    const wide: @Vector(4, u32) = @splat(@bitCast(dmem[at..][0..4].*));
+                    return reg.blend(std.mem.bigToNative(U16, @bitCast(wide)), pair_masks[start >> 2]);
+                },
+                8 => if (start & 7 == 0) {
+                    const wide: @Vector(2, u64) = @splat(@bitCast(dmem[at..][0..8].*));
+                    return reg.blend(std.mem.bigToNative(U16, @bitCast(wide)), half_masks[start >> 3]);
+                },
+                16 => {
+                    reg.lane = std.mem.bigToNative(U16, @bitCast(dmem[at..][0..16].*));
+                    return;
+                },
+                else => {},
+            }
             var bytes = laneBytes(self.v[vt]);
             switch (end - start) {
                 inline 2, 4, 8, 16 => |len| bytes[start..][0..len].* = dmem[at..][0..len].*,
@@ -806,6 +866,7 @@ pub const Vu = struct {
 
     fn writeLanePair(self: *Vu, dest: *Vec, e: u32, value: u32) void {
         _ = self;
+        if (e & 1 == 0) return dest.insert(e >> 1, @truncate(value));
         setByte(dest, e, @truncate(value >> 8));
         if (e != 15) setByte(dest, e + 1, @truncate(value));
     }
@@ -916,7 +977,7 @@ fn laneBytes(v: Vec) [16]u8 {
     return @bitCast(std.mem.nativeToBig(U16, v.lane));
 }
 
-fn broadcast(v: Vec, e: u32) Vec {
+inline fn broadcast(v: *const Vec, e: u32) Vec {
     const a: U16 = v.lane;
     return .{ .lane = switch (@as(u4, @truncate(e))) {
         0, 1 => a,

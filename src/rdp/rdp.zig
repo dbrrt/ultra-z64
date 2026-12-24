@@ -644,8 +644,21 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
     // CI4 without a Z compare; 3D colour-index meshes keep perspective.
     const want_persp = (self.modes & (@as(u64, 1) << 51)) != 0;
     const persp = want_persp and (compare_z or tile.format != 2 or tile.size != 0);
-    const flat = primRgb(self);
-    const mixer = Mixer.of(self);
+    var combiner = Combiner.of(self);
+    if (!shaded) combiner.setShade(wideOf(primRgb(self)));
+    const next_tile = self.tiles[@as(u3, @truncate(header >> 48)) +% 1];
+    const near = Sampler.of(tile);
+    const far = Sampler.of(next_tile);
+    const band = dzBand(dzdx, dzde);
+    const zmode: u2 = @truncate(self.modes >> 10);
+    const filt: u2 = @truncate(self.modes >> 44);
+    const two = combiner.two;
+    const filtered = filt >= 2 or two;
+    const over = blends(self.modes);
+    const drops_clear = rejectsClear(self.modes, 0, textured and tile.format != 4);
+    const shade_dx: Four = .{ drdx, dgdx, dbdx, dadx };
+    // s, t, w, and depth.
+    const place_dx: Four = .{ dsdx, dtdx, dwdx, dzdx };
     var y: i32 = y0;
     // XH, XM, and the attributes are valid at the fractional yh. XL is valid at the fractional ym.
     // Step them onto the integer scanline so a shared edge covers the same pixels in both triangles.
@@ -721,109 +734,78 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
             // An inverted span is the far side of the edge. Filling the raw range smears across the screen.
             if (right > left) {
                 var x: i32 = if (left > clip_left) left else clip_left;
-                const x_end: i32 = if (right < clip_right + 1) right else clip_right + 1;
+                // Addresses grow with x, so a row that leaves memory ends at the first pixel outside.
+                const row_at = @as(u64, self.color_addr) + @as(u64, @intCast(y)) * self.color_width * 2;
+                const room: i32 = @intCast(@min((rdram.len -| row_at) / 2, 0x10000));
+                const x_end: i32 = @min(right, clip_right + 1, room);
+                const z_row = @as(u64, self.z_addr) + @as(u64, @intCast(y)) * self.z_width * 2;
                 const inner_lo = left_c;
                 const inner_hi = right_c - 1;
-                const z_base = nudge(z_edge, dzde, y_shift);
-                const w_base = nudge(w_edge, dwde, y_shift);
-                const s_base = nudge(s_edge, dsde, y_shift);
-                const t_base = nudge(t_edge, dtde, y_shift);
-                const r_base = nudge(r_edge, drde, y_shift);
-                const g_base = nudge(g_edge, dgde, y_shift);
-                const b_base = nudge(b_edge, dbde, y_shift);
-                const a_base = nudge(a_edge, dade, y_shift);
-                const band = dzBand(dzdx, dzde);
-                const zmode: u2 = @truncate(self.modes >> 10);
-                const filt: u2 = @truncate(self.modes >> 44);
-                const two = @as(u2, @truncate(self.modes >> 52)) == 1;
-                var primed = false;
-                var prev_xs: i32 = 0;
-                var z_pix: i64 = 0;
-                var w_pix: i64 = 0;
-                var s_pix: i64 = 0;
-                var t_pix: i64 = 0;
-                var r_pix: i64 = 0;
-                var g_pix: i64 = 0;
-                var b_pix: i64 = 0;
-                var a_pix: i64 = 0;
+                const shade_base: Four = .{
+                    nudge(r_edge, drde, y_shift),
+                    nudge(g_edge, dgde, y_shift),
+                    nudge(b_edge, dbde, y_shift),
+                    nudge(a_edge, dade, y_shift),
+                };
+                const place_base: Four = .{
+                    nudge(s_edge, dsde, y_shift),
+                    nudge(t_edge, dtde, y_shift),
+                    nudge(w_edge, dwde, y_shift),
+                    nudge(z_edge, dzde, y_shift),
+                };
+                // Pixels outside the inner span repeat its end. `measured` says the values come from the edge and not from a step.
+                var measured = false;
+                var prev_xs: i32 = std.math.minInt(i32);
+                var place: Four = @splat(0);
+                var tint: Four = @splat(0);
                 while (x < x_end) : (x += 1) {
                     const xs: i32 = if (inner_hi >= inner_lo) std.math.clamp(x, inner_lo, inner_hi) else x;
-                    if (!primed or xs != prev_xs + 1) {
-                        z_pix = along(z_base, dzdx, xs, major_w);
-                        w_pix = along(w_base, dwdx, xs, major_w);
-                        if (shaded) {
-                            r_pix = along(r_base, drdx, xs, major_w);
-                            g_pix = along(g_base, dgdx, xs, major_w);
-                            b_pix = along(b_base, dbdx, xs, major_w);
-                            a_pix = along(a_base, dadx, xs, major_w);
-                        }
-                        if (textured) {
-                            s_pix = along(s_base, dsdx, xs, major_w);
-                            t_pix = along(t_base, dtdx, xs, major_w);
-                        }
-                    } else {
-                        z_pix = satAdd(z_pix, dzdx);
-                        w_pix = satAdd(w_pix, dwdx);
-                        if (shaded) {
-                            r_pix = satAdd(r_pix, drdx);
-                            g_pix = satAdd(g_pix, dgdx);
-                            b_pix = satAdd(b_pix, dbdx);
-                            a_pix = satAdd(a_pix, dadx);
-                        }
-                        if (textured) {
-                            s_pix = satAdd(s_pix, dsdx);
-                            t_pix = satAdd(t_pix, dtdx);
-                        }
+                    if (xs == prev_xs +% 1) {
+                        place +%= place_dx;
+                        tint +%= shade_dx;
+                        measured = false;
+                    } else if (xs != prev_xs or !measured) {
+                        place = alongFour(place_base, place_dx, xs, major_w);
+                        if (shaded) tint = alongFour(shade_base, shade_dx, xs, major_w);
+                        measured = true;
                     }
                     prev_xs = xs;
-                    primed = true;
-                    if (dest(self, x, y, 2, rdram.len)) |at| {
-                        const depth_at = z_pix;
-                        if (compare_z) {
-                            const depth = depthBits(depth_at);
-                            if (zRead(self, x, y, rdram)) |old| {
-                                if (!depthPasses(zmode, depth, old, band)) continue;
-                            }
+                    const depth = depthBits(place[3]);
+                    const z_at_pixel = z_row + @as(u64, @intCast(x)) * 2;
+                    const z_inside = z_at_pixel + 2 <= rdram.len;
+                    if (compare_z and z_inside) {
+                        const old = std.mem.readInt(u16, rdram[@intCast(z_at_pixel)..][0..2], .big);
+                        if (!depthPasses(zmode, depth, old, band)) continue;
+                    }
+                    const w_pix = place[2];
+                    if (persp and textured and w_pix <= 0) continue;
+                    if (shaded) combiner.setShade(clampFour(tint));
+                    if (textured) {
+                        // A missed sample is outside the tile. Painting zero there cuts a black line through the picture.
+                        var texel: Color = undefined;
+                        if (filtered) {
+                            const s_pos = projectFixed(place[0], w_pix, persp);
+                            const t_pos = projectFixed(place[1], w_pix, persp);
+                            texel = near.filter(self, s_pos, t_pos, filt) orelse continue;
+                            combiner.setTexel(texel);
+                            // Two-cycle TEXEL1 is the next tile. OoT's sky and field blend that tile by primitive or environment alpha.
+                            combiner.setTexel1(if (two and combiner.reads_texel1) far.filter(self, s_pos, t_pos, filt) orelse texel else texel);
+                        } else {
+                            const ss = projectTexel(place[0], w_pix, persp);
+                            const tt = projectTexel(place[1], w_pix, persp);
+                            texel = wideOf(gameTexel(self, tile, shiftTexel(ss, tile.shift_s), shiftTexel(tt, tile.shift_t)) orelse continue);
+                            combiner.setTexel(texel);
+                            combiner.setTexel1(texel);
                         }
-                        if (persp and textured and w_pix <= 0) continue;
-                        const shade = if (shaded) Rgb{
-                            .r = clampChan(r_pix),
-                            .g = clampChan(g_pix),
-                            .b = clampChan(b_pix),
-                            .a = clampChan(a_pix),
-                        } else flat;
-                        const texel = if (textured) blk: {
-                            const numer_s = s_pix;
-                            const numer_t = t_pix;
-                        if (filt >= 2 or two) {
-                            break :blk sampleFiltered(self, tile, projectFixed(numer_s, w_pix, persp), projectFixed(numer_t, w_pix, persp), filt);
-                        }
-                        const ss = projectTexel(numer_s, w_pix, persp);
-                        const tt = projectTexel(numer_t, w_pix, persp);
-                        break :blk gameTexel(self, tile, shiftTexel(ss, tile.shift_s), shiftTexel(tt, tile.shift_t));
-                    } else null;
-                    // A missed sample is outside the tile. Painting zero there cuts a black line through the picture.
-                    if (textured and texel == null) continue;
-                    // Two-cycle TEXEL1 is the next tile. OoT's sky and field blend that tile by primitive or environment alpha.
-                    const texel1 = if (textured and two) blk: {
-                        const next = self.tiles[@as(u3, @truncate(header >> 48)) +% 1];
-                        if (filt >= 2 or two) {
-                            break :blk sampleFiltered(self, next, projectFixed(s_pix, w_pix, persp), projectFixed(t_pix, w_pix, persp), filt) orelse texel;
-                        }
-                        const ss = projectTexel(s_pix, w_pix, persp);
-                        const tt = projectTexel(t_pix, w_pix, persp);
-                        break :blk gameTexel(self, next, shiftTexel(ss, next.shift_s), shiftTexel(tt, next.shift_t)) orelse texel;
-                    } else texel;
-                    const rgb = if (self.combine_set)
-                        mixedColor(self, &mixer, texel orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, texel1 orelse .{ .r = 0, .g = 0, .b = 0, .a = 0 }, shade)
-                    else if (texel) |got| (if (shaded) modulate(got, shade) else got) else shade;
+                    }
+                    const color: Color = if (self.combine_set)
+                        combiner.mix()
+                    else if (textured) (if (shaded) wideOf(modulate(narrowOf(combiner.sources[1]), narrowOf(combiner.sources[4]))) else combiner.sources[1]) else combiner.sources[4];
                     // Bit 0 is the alpha compare. Bit 12 is coverage-from-alpha: a clear texel is not painted, so a sprite keeps the picture behind it.
-                    if (rejectsClear(self.modes, rgb.a, textured and tile.format != 4)) continue;
-                    writeRgb(self.modes, rgb, rdram, at, false);
-                    const depth_bits = depthBits(depth_at);
-                    if (write_z) zWrite(self, x, y, depth_bits, rdram);
+                    if (drops_clear and color[3] == 0) continue;
+                    writeColor(color, over, rdram[@intCast(row_at + @as(u64, @intCast(x)) * 2)..][0..2]);
+                    if (write_z and z_inside) std.mem.writeInt(u16, rdram[@intCast(z_at_pixel)..][0..2], depth, .big);
                 }
-            }
             }
         }
         walk_xh += dxh;
@@ -838,6 +820,196 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
         a_edge += dade;
         z_edge += dzde;
     }
+}
+
+/// Four attributes that step together.
+const Four = @Vector(4, i64);
+/// Red, green, blue, and alpha, 0 to 255.
+const Color = @Vector(4, i32);
+
+fn wideOf(c: Rgb) Color {
+    return @as(@Vector(4, u8), .{ c.r, c.g, c.b, c.a });
+}
+
+fn narrowOf(c: Color) Rgb {
+    const bytes: [4]u8 = @as(@Vector(4, u8), @intCast(c));
+    return .{ .r = bytes[0], .g = bytes[1], .b = bytes[2], .a = bytes[3] };
+}
+
+fn alongFour(base: Four, dedx: Four, x: i32, edge_x: i64) Four {
+    return .{
+        along(base[0], dedx[0], x, edge_x),
+        along(base[1], dedx[1], x, edge_x),
+        along(base[2], dedx[2], x, edge_x),
+        along(base[3], dedx[3], x, edge_x),
+    };
+}
+
+/// The whole part of four 16.16 channels, held to 0 through 255.
+fn clampFour(value: Four) Color {
+    const held = @min(@max(value, @as(Four, @splat(0))), @as(Four, @splat(0xFFFFFF)));
+    return @as(Color, @intCast(held)) >> @splat(16);
+}
+
+/// True when the blender mixes with the stored pixel. The modes are the ones `blendOver` accepts.
+fn blends(modes: u64) bool {
+    const xlu = (modes >> 30) & 3 == 0 and (modes >> 26) & 3 == 0 and (modes >> 22) & 3 == 1 and (modes >> 18) & 3 == 0;
+    return xlu or (modes & (@as(u64, 1) << 14)) != 0;
+}
+
+/// `writeRgb` for a 16-bit pixel.
+inline fn writeColor(src: Color, over: bool, pixel: *[2]u8) void {
+    var out = src;
+    const alpha = src[3];
+    if (over and alpha < 255) {
+        // The stored pixel shows through whole, so it stays.
+        if (alpha == 0) return;
+        const Wide = @Vector(4, u16);
+        const a: Wide = @splat(@intCast(alpha));
+        const dst: Wide = @intCast(spread16(std.mem.readInt(u16, pixel, .big)));
+        out = (@as(Wide, @intCast(src)) * a + dst * (@as(Wide, @splat(255)) - a)) / @as(Wide, @splat(255));
+    }
+    const word: u32 = @bitCast(@as(@Vector(4, u8), @intCast(out)));
+    const little = if (native_little) word else @byteSwap(word);
+    var stored = (little & 0xF8) << 8 | (little >> 8 & 0xF8) << 3 | (little >> 16 & 0xF8) >> 2;
+    if (alpha != 0) stored |= 1;
+    std.mem.writeInt(u16, pixel, @intCast(stored), .big);
+}
+
+const native_little = @import("builtin").cpu.arch.endian() == .little;
+
+/// A 16-bit pixel as red, green, blue, and alpha bytes from the low end up.
+inline fn expand16(pix: u16) u32 {
+    const p: u32 = pix;
+    const fives = (p >> 11 & 31) | (p >> 6 & 31) << 8 | (p >> 1 & 31) << 16;
+    return fives << 3 | (fives >> 2 & 0x070707) | (0 -% (p & 1)) << 24;
+}
+
+inline fn bytesOf(word: u32) @Vector(4, u8) {
+    return @bitCast(if (native_little) word else @byteSwap(word));
+}
+
+inline fn spread16(pix: u16) Color {
+    return bytesOf(expand16(pix));
+}
+
+/// Wrap and clamp rules of one tile axis, worked out once. `at` gives what `tileIndex` gives.
+const Axis = struct {
+    origin: i32,
+    min: i32,
+    max: i32,
+    bits: i32,
+    /// The bit that selects a mirrored copy. 0 without mirror.
+    fold: i32,
+
+    fn of(lo: u12, hi: u12, mask: u4, mirror: bool, clamp_edge: bool) ?Axis {
+        const start: i32 = lo >> 2;
+        const end = @as(i32, hi >> 2) - start;
+        if (end < 0) return null;
+        const size = @as(i32, 1) << mask;
+        var axis = Axis{ .origin = start, .min = 0, .max = end, .bits = -1, .fold = 0 };
+        if (clamp_edge) {
+            if (mask != 0) axis.bits = size - 1;
+        } else if (mask != 0) {
+            axis.min = std.math.minInt(i32);
+            axis.max = std.math.maxInt(i32);
+            axis.bits = if (mirror) size * 2 - 1 else size - 1;
+            axis.fold = if (mirror) size else 0;
+        } else if (end == 0) axis.max = std.math.maxInt(i32);
+        return axis;
+    }
+
+    inline fn at(self: *const Axis, coord: i32) i32 {
+        const index = @min(@max(coord - self.origin, self.min), self.max) & self.bits;
+        return if (index & self.fold != 0) index ^ self.bits else index;
+    }
+};
+
+/// One tile ready to sample.
+const Sampler = struct {
+    tile: Tile,
+    s: Axis,
+    t: Axis,
+    base: u32,
+    stride: u32,
+    empty: bool,
+    direct: bool,
+
+    fn of(tile: Tile) Sampler {
+        const none = Axis{ .origin = 0, .min = 0, .max = 0, .bits = 0, .fold = 0 };
+        const s = Axis.of(tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s);
+        const t = Axis.of(tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t);
+        return .{
+            .tile = tile,
+            .s = s orelse none,
+            .t = t orelse none,
+            .base = @as(u32, tile.address) * 8,
+            .stride = @as(u32, tile.line) * 8,
+            .empty = s == null or t == null,
+            .direct = tile.format == 0 and tile.size == 2 and tile.line != 0,
+        };
+    }
+
+    /// Bilinear sample. A point sample leaves a hard edge between texel rows, which reads as a horizontal line across the face.
+    inline fn filter(self: *const Sampler, rdp: *const Rdp, s: TexPos, t: TexPos, filt: u2) ?Color {
+        // An axis has no index only when the tile is empty.
+        if (self.empty) return null;
+        const ss = shiftPos(s, self.tile.shift_s);
+        const tt = shiftPos(t, self.tile.shift_t);
+        const sf: u8 = if (filt == 3) 128 else ss.f;
+        const tf: u8 = if (filt == 3) 128 else tt.f;
+        // Neighbors share a row or a column, so each wrap or clamp is worked out once.
+        const s0 = self.s.at(ss.i);
+        const s1 = self.s.at(ss.i + 1);
+        const t0 = self.t.at(tt.i);
+        const t1 = self.t.at(tt.i + 1);
+        if (self.direct) {
+            const row0 = self.base + @as(u32, @intCast(t0)) * self.stride;
+            const row1 = self.base + @as(u32, @intCast(t1)) * self.stride;
+            const left = @as(u32, @intCast(s0)) * 2;
+            const right = @as(u32, @intCast(s1)) * 2;
+            if (@max(row0, row1) + @max(left, right) + 2 <= 4096) {
+                return blendTexels(.{
+                    texel16(&rdp.tmem, row0 + left),
+                    texel16(&rdp.tmem, row0 + right),
+                    texel16(&rdp.tmem, row1 + left),
+                    texel16(&rdp.tmem, row1 + right),
+                }, sf, tf);
+            }
+        }
+        return self.filterOther(rdp, s0, s1, t0, t1, sf, tf);
+    }
+
+    noinline fn filterOther(self: *const Sampler, rdp: *const Rdp, s0: i32, s1: i32, t0: i32, t1: i32, sf: u8, tf: u8) ?Color {
+        // The formats game meshes use pick their decoder once for the four texels.
+        return switch (@as(u5, self.tile.format) << 2 | self.tile.size) {
+            inline 0 << 2 | 2, 2 << 2 | 0, 2 << 2 | 1, 3 << 2 | 0, 3 << 2 | 1, 3 << 2 | 2, 4 << 2 | 0, 4 << 2 | 1 => |kind| blk: {
+                var fixed = self.tile;
+                fixed.format = kind >> 2;
+                fixed.size = kind & 3;
+                break :blk blendFour(rdp, fixed, s0, s1, t0, t1, sf, tf);
+            },
+            else => blendFour(rdp, self.tile, s0, s1, t0, t1, sf, tf),
+        };
+    }
+};
+
+inline fn texel16(tmem: *const [4096]u8, at: u32) u32 {
+    return expand16(std.mem.readInt(u16, tmem[at..][0..2], .big));
+}
+
+/// Four texels, as two rows of two, blended by the fractions toward the right and the lower one.
+inline fn blendTexels(texels: @Vector(4, u32), sf: u8, tf: u8) Color {
+    const Row = @Vector(8, u16);
+    const eight: @Vector(8, u4) = @splat(8);
+    const all: @Vector(16, u16) = @as(@Vector(16, u8), @bitCast(if (native_little) texels else @byteSwap(texels)));
+    const near: Row = @shuffle(u16, all, undefined, [8]i32{ 0, 1, 2, 3, 8, 9, 10, 11 });
+    const far: Row = @shuffle(u16, all, undefined, [8]i32{ 4, 5, 6, 7, 12, 13, 14, 15 });
+    const rows = (near * @as(Row, @splat(256 - @as(u16, sf))) + far * @as(Row, @splat(sf))) >> eight;
+    const Wide = @Vector(4, u16);
+    const top: Wide = @shuffle(u16, rows, undefined, [4]i32{ 0, 1, 2, 3 });
+    const low: Wide = @shuffle(u16, rows, undefined, [4]i32{ 4, 5, 6, 7 });
+    return @intCast((top * @as(Wide, @splat(256 - @as(u16, tf))) + low * @as(Wide, @splat(tf))) >> @splat(8));
 }
 
 /// A nearer pixel wins. Opaque, interpenetrating, and decal pixels also stay when they are still on the same surface, within the depth slope. A strict test there drops the rest of a large polygon.
@@ -949,7 +1121,7 @@ fn pull(value: i64, slope: i64, frac: i32) i64 {
     return value - @divFloor(slope * @as(i64, frac), 4);
 }
 
-/// `(numer << shift) / denom` without a 128-bit divide. A positive coefficient that fits stays in one 64-bit division. A wider one splits into quotient and remainder. A negative coefficient uses the wide divide and saturates.
+/// `(numer << shift) / denom` without a 128-bit divide. A coefficient that fits stays in one 64-bit division. A wider positive one splits into quotient and remainder. A wider negative one uses the wide divide and saturates.
 fn divTruncShift(numer: i64, comptime shift: u6, denom: i64) i64 {
     return divShift(numer, shift, denom, false);
 }
@@ -960,13 +1132,13 @@ fn divFloorShift(numer: i64, comptime shift: u6, denom: i64) i64 {
 
 fn divShift(numer: i64, comptime shift: u6, denom: i64, floor: bool) i64 {
     const w: i64 = if (denom == 0) 1 else denom;
-    if (numer >= 0 and w > 0) {
+    if (w > 0) {
         const lim = std.math.maxInt(i64) >> shift;
-        if (numer <= lim) {
+        if (numer <= lim and numer >= -lim) {
             const shifted = numer << shift;
             return if (floor) @divFloor(shifted, w) else @divTrunc(shifted, w);
         }
-        if (w <= lim) {
+        if (numer >= 0 and w <= lim) {
             const q = if (floor) @divFloor(numer, w) else @divTrunc(numer, w);
             const r: i64 = @intCast(@as(i128, numer) - @as(i128, q) * w);
             const frac = if (floor) @divFloor(r << shift, w) else @divTrunc(r << shift, w);
@@ -993,7 +1165,13 @@ fn satAdd(value: i64, delta: i64) i64 {
 
 /// Attribute at the left of pixel x. The coefficient is valid on the major edge, whose fraction is kept.
 fn along(base: i64, dedx: i64, x: i32, edge_x: i64) i64 {
-    const dist: i128 = (@as(i64, x) << 16) - edge_x;
+    const near = (@as(i64, x) << 16) - edge_x;
+    // Most spans fit in 64 bits.
+    const half_range = std.math.maxInt(i32);
+    if (@abs(near) <= half_range and @abs(dedx) <= half_range and @abs(base) <= 1 << 61) {
+        return base + @divTrunc(near * dedx, 0x10000);
+    }
+    const dist: i128 = near;
     const stepped = @divTrunc(dist * @as(i128, dedx), 0x10000);
     const sum = @as(i128, base) + stepped;
     if (sum > std.math.maxInt(i64)) return std.math.maxInt(i64);
@@ -1044,65 +1222,26 @@ const TexPos = struct { i: i32, f: u8 };
 /// Texel index plus the fraction toward the next texel. Eight fraction bits sit under the same integer `projectTexel` returns.
 fn projectFixed(numer: i64, denom: i64, persp: bool) TexPos {
     const q: i64 = if (!persp) numer >> 13 else divFloorShift(numer, 18, denom);
-    const index = @divFloor(q, 256);
-    const frac = q - index * 256;
-    const i: i32 = if (index > 4095) 4095 else if (index < -4096) -4096 else @intCast(index);
-    const f: u8 = if (frac <= 0) 0 else if (frac >= 255) 255 else @intCast(frac);
-    return .{ .i = i, .f = f };
+    return .{ .i = @intCast(std.math.clamp(q >> 8, -4096, 4095)), .f = @truncate(@as(u64, @bitCast(q))) };
 }
 
 fn shiftPos(pos: TexPos, shift: u4) TexPos {
     if (shift == 0) return pos;
     const bits = (@as(i32, pos.i) << 8) | pos.f;
     const moved: i32 = if (shift < 11) bits >> @intCast(shift) else bits << @intCast(@as(u5, 16) - shift);
-    const index = @divFloor(moved, 256);
-    return .{ .i = index, .f = @intCast(moved - index * 256) };
+    return .{ .i = moved >> 8, .f = @truncate(@as(u32, @bitCast(moved))) };
 }
 
-/// Bilinear sample. A point sample leaves a hard edge between texel rows, which reads as a horizontal line across the face.
-fn sampleFiltered(self: *const Rdp, tile: Tile, s: TexPos, t: TexPos, filt: u2) ?Rgb {
-    const ss = shiftPos(s, tile.shift_s);
-    const tt = shiftPos(t, tile.shift_t);
-    const sf: u8 = if (filt == 3) 128 else ss.f;
-    const tf: u8 = if (filt == 3) 128 else tt.f;
-    // Neighbors share a row or a column, so each wrap or clamp is worked out once. An axis has no index only when the tile is empty.
-    const t0 = tileIndex(tt.i, tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return null;
-    const s0 = tileIndex(ss.i, tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return null;
-    if (sf == 0 and tf == 0) return decodeTexel(self, tile, s0, t0);
-    const t1 = tileIndex(tt.i + 1, tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return null;
-    const s1 = tileIndex(ss.i + 1, tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return null;
-    // The formats game meshes use pick their decoder once for the four texels.
-    return switch (@as(u5, tile.format) << 2 | tile.size) {
-        inline 0 << 2 | 2, 2 << 2 | 0, 2 << 2 | 1, 3 << 2 | 0, 3 << 2 | 1, 3 << 2 | 2, 4 << 2 | 0, 4 << 2 | 1 => |kind| blk: {
-            var fixed = tile;
-            fixed.format = kind >> 2;
-            fixed.size = kind & 3;
-            break :blk blendFour(self, fixed, s0, s1, t0, t1, sf, tf);
-        },
-        else => blendFour(self, tile, s0, s1, t0, t1, sf, tf),
-    };
-}
-
-inline fn blendFour(self: *const Rdp, tile: Tile, s0: i32, s1: i32, t0: i32, t1: i32, sf: u8, tf: u8) ?Rgb {
+inline fn blendFour(self: *const Rdp, tile: Tile, s0: i32, s1: i32, t0: i32, t1: i32, sf: u8, tf: u8) ?Color {
     const c00 = texelAt(self, tile, s0, t0) orelse return null;
     const c10 = texelAt(self, tile, s1, t0) orelse c00;
     const c01 = texelAt(self, tile, s0, t1) orelse c00;
     const c11 = texelAt(self, tile, s1, t1) orelse c10;
-    // Both blends as one row of four channels.
-    const Wide = @Vector(4, u16);
-    const eight: @Vector(4, u4) = @splat(8);
-    const far_s: Wide = @splat(sf);
-    const near_s = @as(Wide, @splat(256)) - far_s;
-    const far_t: Wide = @splat(tf);
-    const near_t = @as(Wide, @splat(256)) - far_t;
-    const top = (channels(c00) * near_s + channels(c10) * far_s) >> eight;
-    const low = (channels(c01) * near_s + channels(c11) * far_s) >> eight;
-    const out: [4]u8 = @as(@Vector(4, u8), @intCast((top * near_t + low * far_t) >> eight));
-    return .{ .r = out[0], .g = out[1], .b = out[2], .a = out[3] };
+    return blendTexels(.{ packed32(c00), packed32(c10), packed32(c01), packed32(c11) }, sf, tf);
 }
 
-fn channels(c: Rgb) @Vector(4, u16) {
-    return .{ c.r, c.g, c.b, c.a };
+inline fn packed32(c: Rgb) u32 {
+    return c.r | @as(u32, c.g) << 8 | @as(u32, c.b) << 16 | @as(u32, c.a) << 24;
 }
 
 fn rgba16(pix: u16) Rgb {
@@ -1239,6 +1378,116 @@ fn mixedColor(self: *const Rdp, mixer: *const Mixer, texel: Rgb, texel1: Rgb, sh
     // The second cycle keeps the primitive tile. OoT's second cycle multiplies the first result by shade and does not read TEXEL1.
     return evalCycle(self, &mixer.second, texel, texel1, shade, combined);
 }
+
+/// The combiner word turned into indexes over one table of sources, so a pixel evaluates it without a branch per input. The result is what `mixedColor` gives.
+const Combiner = struct {
+    /// 0 combined, 1 texel, 2 next texel, 3 primitive, 4 shade, 5 environment, 6 one, 7 zero. 8 is 256. 9 through 15 are single values in every channel: the alpha of combined, texel, next texel, primitive, shade, and environment, then the primitive LOD fraction.
+    sources: [16]Color,
+    first: Inputs,
+    second: Inputs,
+    two: bool,
+    reads_texel1: bool,
+
+    const Inputs = struct {
+        a: u4,
+        b: u4,
+        c: u4,
+        d: u4,
+        aa: u4,
+        ab: u4,
+        ac: u4,
+        ad: u4,
+
+        fn of(in: CycleIn) Inputs {
+            return .{
+                .a = if (in.a >= 8) 7 else @intCast(in.a),
+                .b = if (in.b >= 8) 7 else @intCast(in.b),
+                // The same sources as `factor`.
+                .c = switch (in.c) {
+                    0...5 => @intCast(in.c),
+                    6 => 8,
+                    7...12 => @intCast(in.c + 2),
+                    14 => 15,
+                    else => 7,
+                },
+                .d = @intCast(in.d),
+                .aa = @intCast(in.aa),
+                .ab = @intCast(in.ab),
+                // The same sources as `scale`.
+                .ac = if (in.ac == 6) 15 else @intCast(in.ac),
+                .ad = @intCast(in.ad),
+            };
+        }
+
+        fn reads(self: Inputs, source: u4, alpha: u4) bool {
+            const all = [_]u4{ self.a, self.b, self.c, self.d, self.aa, self.ab, self.ac, self.ad };
+            for (all) |index| if (index == source or index == alpha) return true;
+            return false;
+        }
+    };
+
+    fn of(rdp: *const Rdp) Combiner {
+        const mixer = Mixer.of(rdp);
+        const second = Inputs.of(mixer.second);
+        const first = Inputs.of(mixer.first);
+        var out = Combiner{
+            .sources = @splat(@splat(0)),
+            .first = first,
+            .second = second,
+            .two = mixer.two,
+            .reads_texel1 = first.reads(2, 11) or second.reads(2, 11),
+        };
+        out.sources[3] = .{ rdp.prim_r, rdp.prim_g, rdp.prim_b, rdp.prim_a };
+        out.sources[5] = .{ rdp.env_r, rdp.env_g, rdp.env_b, rdp.env_a };
+        out.sources[6] = @splat(255);
+        out.sources[8] = @splat(256);
+        out.sources[12] = @splat(rdp.prim_a);
+        out.sources[14] = @splat(rdp.env_a);
+        out.sources[15] = @splat(rdp.prim_lod);
+        return out;
+    }
+
+    inline fn setTexel(self: *Combiner, color: Color) void {
+        self.sources[1] = color;
+        self.sources[10] = @splat(color[3]);
+    }
+
+    inline fn setTexel1(self: *Combiner, color: Color) void {
+        self.sources[2] = color;
+        self.sources[11] = @splat(color[3]);
+    }
+
+    inline fn setShade(self: *Combiner, color: Color) void {
+        self.sources[4] = color;
+        self.sources[13] = @splat(color[3]);
+    }
+
+    inline fn mix(self: *Combiner) Color {
+        if (self.two) {
+            self.sources[0] = @splat(0);
+            self.sources[9] = @splat(0);
+            const combined = self.cycle(&self.first);
+            self.sources[0] = combined;
+            self.sources[9] = @splat(combined[3]);
+        }
+        return self.cycle(&self.second);
+    }
+
+    inline fn cycle(self: *const Combiner, in: *const Inputs) Color {
+        const a = self.pick(in.a, in.aa);
+        const b = self.pick(in.b, in.ab);
+        const c = self.pick(in.c, in.ac);
+        const d = self.pick(in.d, in.ad);
+        const product = (a - b) * c;
+        // Divide by 256 toward zero.
+        const eighth = (product + ((product >> @splat(31)) & @as(Color, @splat(255)))) >> @splat(8);
+        return @min(@max(eighth + d, @as(Color, @splat(0))), @as(Color, @splat(255)));
+    }
+
+    inline fn pick(self: *const Combiner, color: u4, alpha: u4) Color {
+        return @select(i32, @Vector(4, bool){ true, true, true, false }, self.sources[color], self.sources[alpha]);
+    }
+};
 
 fn modulate(texel: Rgb, shade: Rgb) Rgb {
     return .{
@@ -1467,20 +1716,21 @@ fn fill(self: *Rdp, word: u64, rdram: []u8) Error!void {
     };
     const bounds = covered(word) orelse return;
     if (!try fits(self, bounds, bpp, rdram.len)) return error.Refused;
-    var y = bounds.uly;
-    while (y <= bounds.lry) : (y += 1) {
-        var x = bounds.ulx;
-        while (x <= bounds.lrx) : (x += 1) {
-            if (!inside(self, x, y)) continue;
-            const at = dest(self, x, y, bpp, rdram.len).?;
-            if (bpp == 2) {
-                const color: u16 = if ((@as(u32, @intCast(x)) & 1) == 0)
-                    @truncate(self.fill_color >> 16)
-                else
-                    @truncate(self.fill_color);
-                std.mem.writeInt(u16, rdram[at..][0..2], color, .big);
-            } else std.mem.writeInt(u32, rdram[at..][0..4], self.fill_color, .big);
-        }
+    // The same pixels `inside` accepts.
+    const left = @max(bounds.ulx, edge(self.scissor_ulx, false));
+    const right = @min(bounds.lrx, edge(self.scissor_lrx, true));
+    const bottom = @min(bounds.lry, edge(self.scissor_lry, true) - 1);
+    if (left > right) return;
+    // A 16-bit row starting on an odd pixel starts with the low half.
+    const color = if (bpp == 2 and left & 1 != 0) std.math.rotl(u32, self.fill_color, 16) else self.fill_color;
+    const stored = std.mem.nativeToBig(u32, color);
+    const nbytes = @as(usize, @intCast(right - left + 1)) * bpp;
+    var y = @max(bounds.uly, edge(self.scissor_uly, false));
+    while (y <= bottom) : (y += 1) {
+        const row = rdram[dest(self, left, y, bpp, rdram.len).?..][0..nbytes];
+        const pairs = std.mem.bytesAsSlice([4]u8, row[0 .. nbytes & ~@as(usize, 3)]);
+        @memset(pairs, @bitCast(stored));
+        if (nbytes & 2 != 0) row[nbytes - 2 ..][0..2].* = @as([4]u8, @bitCast(stored))[0..2].*;
     }
 }
 

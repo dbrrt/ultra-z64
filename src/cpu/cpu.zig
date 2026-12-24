@@ -13,6 +13,9 @@ pub const Delay = struct {
     execute: bool,
 };
 
+/// Steps the signal processor takes ahead of each main processor instruction. `Rsp.pullAhead` says why.
+const rsp_lead: u32 = 16;
+
 const Product = struct { hi: u64, lo: u64 };
 
 const ExcInfo = struct {
@@ -100,23 +103,65 @@ pub const Cpu = struct {
                 done += ran;
                 if (done == limit or self.stopped) return done;
             }
-            const outcome = self.step(m);
+            if (!m.rsp.halted and !m.rsp.stopped and self.idling(m)) {
+                done += self.idle(m, limit - done);
+                continue;
+            }
+            const outcome = self.stepOnce(m);
             if (outcome == .stopped) return done;
             if (outcome == .retired) {
                 done += 1;
                 self.cop0.retire();
                 m.retireTimers();
-                if (!m.rsp.halted and !self.stopped) {
-                    if (m.rsp.step(m.rdram, &m.mi) == .stop) self.stopped = true;
-                    m.mi.sync(&self.cop0);
-                }
             }
             if (!m.rsp.halted and !self.stopped) {
-                if (!m.rsp.pullAhead(m.rdram, &m.mi, &m.rdp, 16)) self.stopped = true;
+                // One signal processor step belongs to the retired instruction. The others are the lead `pullAhead` describes.
+                if (outcome == .retired and m.rsp.stopped) {
+                    self.stopped = true;
+                } else if (!m.rsp.pullAhead(m.rdram, &m.mi, &m.rdp, if (outcome == .retired) rsp_lead + 1 else rsp_lead)) self.stopped = true;
                 m.mi.sync(&self.cop0);
             }
         }
         return done;
+    }
+
+    /// True in front of a branch to itself over a no-op, with no interrupt to take and more than one instruction before a timer.
+    fn idling(self: *const Cpu, m: *Machine) bool {
+        if (self.delay != null or self.cop0.interruptReady() or !tlb_mod.inKernel(self.cop0.status)) return false;
+        const branch = ramWord(m.rdram, self.pc) orelse return false;
+        // beq r0, r0, -1
+        if (branch != 0x1000FFFF or ramWord(m.rdram, self.pc +% 4) != 0) return false;
+        return self.cop0.untilTimer() > 1 and m.quietTimers() > 0;
+    }
+
+    /// The main processor waits while the signal processor works. Each instruction of the wait is worth `rsp_lead + 1` steps, so the steps run together until one raises an interrupt, and the instructions are counted after. Returns the retired instructions.
+    fn idle(self: *Cpu, m: *Machine, limit: u32) u32 {
+        const group = rsp_lead + 1;
+        const room: u32 = @intCast(@min(limit, self.cop0.untilTimer() - 1, m.quietTimers(), 1 << 20));
+        const taken = m.rsp.pull(m.rdram, &m.mi, &m.rdp, room * group, true);
+        const turns = std.math.divCeil(u32, taken, group) catch unreachable;
+        // The interrupt is seen after the instruction whose steps raised it, so the rest of those steps still run.
+        if (!m.rsp.pullAhead(m.rdram, &m.mi, &m.rdp, turns * group - taken)) self.stopped = true;
+        self.cop0.retireMany(turns);
+        m.retireQuiet(turns);
+        m.mi.sync(&self.cop0);
+        // An odd count ends between the branch and its slot.
+        if (turns & 1 != 0) self.delay = .{ .word = 0, .at = self.pc +% 4, .target = self.pc, .execute = true };
+        if (self.delay) |slot| self.pc = slot.at;
+        return turns;
+    }
+
+    /// `step`, by way of `quiet` when the instruction allows it. The signal processor keeps the main processor to one instruction at a time, and `quiet` decodes a common one with less work.
+    fn stepOnce(self: *Cpu, m: *Machine) Outcome {
+        // `step` counts leaving a skipped slot on its own.
+        const skipping = if (self.delay) |pending| !pending.execute else false;
+        if (m.rsp.halted or skipping or self.cop0.interruptReady()) return self.step(m);
+        const at = self.pc;
+        if (self.quiet(m, 1) == 1) return .retired;
+        if (self.stopped) return .stopped;
+        // An exception moved the program counter. Otherwise nothing ran.
+        if (self.pc != at) return .consumed;
+        return self.step(m);
     }
 
     /// Up to `room` instructions that stay in RDRAM and the register files. No device, timer, or interrupt can change while this runs, so none is polled.
@@ -130,21 +175,21 @@ pub const Cpu = struct {
         r[0] = 0;
         var n: u32 = 0;
         var pc = self.pc;
-        var slot: ?Delay = self.delay;
-        if (slot) |pending| {
-            if (pending.execute and isBranchOrJump(pending.word)) return 0;
-        }
+        // The slot and whether it is in use stay apart. Clearing an optional this wide after every instruction costs more than most instructions.
+        var slotted = self.delay != null;
+        var slot: Delay = self.delay orelse undefined;
+        if (slotted and slot.execute and isBranchOrJump(slot.word)) return 0;
         while (n < room) {
             var word: u32 = undefined;
             var next = pc +% 4;
-            if (slot) |pending| {
-                if (!pending.execute) {
-                    pc = pending.target;
-                    slot = null;
+            if (slotted) {
+                if (!slot.execute) {
+                    pc = slot.target;
+                    slotted = false;
                     continue;
                 }
-                word = pending.word;
-                next = pending.target;
+                word = slot.word;
+                next = slot.target;
             } else {
                 word = ramWord(ram, pc) orelse break;
             }
@@ -180,7 +225,7 @@ pub const Cpu = struct {
                         0x2B => r[dest] = @intFromBool(a < b),
                         0x2D => r[dest] = a +% b,
                         else => {
-                            if (!self.settled(m, word, &pc, next, &slot, &n)) return n;
+                            if (!self.settled(m, word, &pc, next, &slot, &slotted, &n)) return n;
                             continue;
                         },
                     }
@@ -243,7 +288,7 @@ pub const Cpu = struct {
                         .ri, .fpe => |_, tag| {
                             self.pc = pc;
                             self.delay = null;
-                            _ = self.enter(pc, next, slot != null, .{ .code = if (tag == .ri) .ri else .fpe });
+                            _ = self.enter(pc, next, slotted, .{ .code = if (tag == .ri) .ri else .fpe });
                             return n;
                         },
                     }
@@ -269,11 +314,11 @@ pub const Cpu = struct {
                 // A partial or linked access. The aligned word it touches has to be in RDRAM.
                 0x1A, 0x1B, 0x22, 0x26, 0x2A, 0x2C, 0x2D, 0x2E, 0x30, 0x34, 0x38, 0x3C => {
                     if (ramBytes(ram, (a +% extended) & ~@as(u64, 7), 8) == null) break;
-                    if (!self.settled(m, word, &pc, next, &slot, &n)) return n;
+                    if (!self.settled(m, word, &pc, next, &slot, &slotted, &n)) return n;
                     continue;
                 },
                 else => {
-                    if (!self.settled(m, word, &pc, next, &slot, &n)) return n;
+                    if (!self.settled(m, word, &pc, next, &slot, &slotted, &n)) return n;
                     continue;
                 },
             }
@@ -289,32 +334,34 @@ pub const Cpu = struct {
                     continue;
                 }
                 slot = .{ .word = if (jump_to.execute_slot) slot_word else 0, .at = slot_at, .target = jump_to.target, .execute = jump_to.execute_slot };
+                slotted = true;
                 pc = slot_at;
                 n += 1;
                 continue;
             }
             r[0] = 0;
-            slot = null;
+            slotted = false;
             pc = next;
             n += 1;
         }
         self.pc = pc;
-        self.delay = slot;
+        self.delay = if (slotted) slot else null;
         return n;
     }
 
     /// Hand one instruction of a quiet run to `execute` and take the registers back. False ends the run: the instruction raised or stopped.
-    fn settled(self: *Cpu, m: *Machine, word: u32, pc: *u64, next: u64, slot: *?Delay, n: *u32) bool {
-        const in_slot = slot.* != null;
+    fn settled(self: *Cpu, m: *Machine, word: u32, pc: *u64, next: u64, slot: *Delay, slotted: *bool, n: *u32) bool {
+        const in_slot = slotted.*;
         self.pc = pc.*;
         self.delay = null;
         if (self.execute(m, word, pc.*, next, in_slot) != .retired) return false;
         n.* += 1;
         if (self.stopped) return false;
         pc.* = self.pc;
-        slot.* = self.delay;
-        if (self.delay) |pending| return !(pending.execute and isBranchOrJump(pending.word));
-        return true;
+        slotted.* = self.delay != null;
+        const pending = self.delay orelse return true;
+        slot.* = pending;
+        return !(pending.execute and isBranchOrJump(pending.word));
     }
 
     fn step(self: *Cpu, m: *Machine) Outcome {
