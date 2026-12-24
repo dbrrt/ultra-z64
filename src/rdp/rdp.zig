@@ -42,8 +42,6 @@ const Tile = struct {
     th: u12 = 0,
     /// Set when Load Block placed this tile. The bytes stay in the order they were loaded.
     block: bool = false,
-    /// 32-bit texels: red and green on the line, blue and alpha in the other half of texture memory.
-    packed16: bool = false,
 };
 
 const Bounds = struct {
@@ -424,8 +422,6 @@ fn storeTileSize(self: *Rdp, word: u64) void {
 
 fn storeTile(self: *Rdp, word: u64) void {
     const index: u3 = @truncate(word >> 24);
-    const siz: u2 = @truncate(word >> 51);
-    const line: u16 = @as(u16, @truncate(word >> 41)) & 0x1FF;
     self.tiles[index] = .{
         .format = @truncate(word >> 53),
         .size = @truncate(word >> 51),
@@ -440,16 +436,7 @@ fn storeTile(self: *Rdp, word: u64) void {
         .mirror_s = ((word >> 8) & 1) == 1,
         .mask_s = @truncate(word >> 4),
         .shift_s = @truncate(word),
-        // A 32-bit row keeps red and green on this line and blue and alpha in the other half of texture memory. The line is the 16-bit stride.
-        // Width 1 is the unset image. The load sees the real width and sets the split.
-        .packed16 = split32Line(siz, line, self.tex_width),
     };
-}
-
-/// A 32-bit tile stores two bytes per texel on the line. The match is the image width. Width 1 is unset, so the later load decides the split.
-fn split32Line(size: u2, line: u16, width: u32) bool {
-    if (size != 3 or line == 0 or width <= 1) return false;
-    return @as(u32, line) * 4 == width;
 }
 
 const Span = struct { s: i32, t: i32, x: i32, y: i32 };
@@ -1997,25 +1984,12 @@ inline fn texelAt(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
     }
     if (tile.format == 1) return null;
     if (tile.format == 0 and tile.size == 3) {
-        if (tile.packed16) {
-            const halves = split32(tile, ss, tt) orelse return null;
-            return .{
-                .r = self.tmem[halves.rg],
-                .g = self.tmem[halves.rg + 1],
-                .b = self.tmem[halves.ba],
-                .a = self.tmem[halves.ba + 1],
-            };
-        }
-        if (ss < 0 or tt < 0) return null;
-        if (tt > 0 and tile.line == 0) return null;
-        const at = @as(u64, tile.address) * 8 + @as(u64, @intCast(tt)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(ss)) * 4;
-        if (at + 4 > self.tmem.len) return null;
-        const start: usize = @intCast(at);
+        const halves = split32(tile, ss, tt) orelse return null;
         return .{
-            .r = self.tmem[start],
-            .g = self.tmem[start + 1],
-            .b = self.tmem[start + 2],
-            .a = self.tmem[start + 3],
+            .r = self.tmem[halves.rg],
+            .g = self.tmem[halves.rg + 1],
+            .b = self.tmem[halves.ba],
+            .a = self.tmem[halves.ba + 1],
         };
     }
     if (tile.format == 3 and tile.size == 2) {
@@ -2098,10 +2072,10 @@ fn fits(self: *const Rdp, bounds: Bounds, bpp: u32, len: usize) Error!bool {
 }
 
 /// A line size of 0 keeps the bytes packed. A non-zero line jumps to that stride when `dxt` crosses a row.
-fn advanceBlock(ptr: *u64, row: *u64, frac: *u32, stride: u64, dxt: u32) void {
+fn advanceBlock(ptr: *u64, row: *u64, frac: *u32, stride: u64, dxt: u32, step: u64) void {
     frac.* += dxt;
     if (frac.* < 0x800 or stride == 0) {
-        ptr.* += 8;
+        ptr.* += step;
         while (frac.* >= 0x800) : (frac.* -= 0x800) {}
         return;
     }
@@ -2125,6 +2099,11 @@ fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const start = @as(u64, self.tex_addr) + (@as(u64, ult) * self.tex_width + uls) * bpp;
     const nbytes = @as(u64, count) * bpp;
     if (start + nbytes > rdram.len) return error.Refused;
+    if (bpp == 4) {
+        try loadBlockSplit(self, tile, @intCast(start), count, dxt, rdram);
+        self.tiles[@as(u3, @truncate(word >> 24))].block = dxt != 0;
+        return;
+    }
     const origin = @as(u64, tile.address) * 8;
     if (dxt == 0) {
         if (origin + nbytes > self.tmem.len) return error.Refused;
@@ -2132,24 +2111,8 @@ fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
         const from: usize = @intCast(start);
         const to: usize = @intCast(origin);
         const len: usize = @intCast(nbytes);
-        const index: u3 = @truncate(word >> 24);
-        if (bpp == 4 and split32Line(tile.size, tile.line, self.tex_width)) {
-            var texel: u32 = 0;
-            while (texel < count) : (texel += 1) {
-                const halves = split32(tile, @intCast(texel), 0) orelse return error.Refused;
-                const src = from + texel * 4;
-                if (src + 4 > rdram.len) return error.Refused;
-                self.tmem[halves.rg] = rdram[src];
-                self.tmem[halves.rg + 1] = rdram[src + 1];
-                self.tmem[halves.ba] = rdram[src + 2];
-                self.tmem[halves.ba + 1] = rdram[src + 3];
-            }
-            self.tiles[index].packed16 = true;
-            self.tiles[index].block = false;
-            return;
-        }
         @memcpy(self.tmem[to..][0..len], rdram[from..][0..len]);
-        self.tiles[index].block = false;
+        self.tiles[@as(u3, @truncate(word >> 24))].block = false;
         return;
     }
     if (nbytes % 8 != 0) return error.Refused;
@@ -2160,7 +2123,7 @@ fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     var done: u64 = 0;
     while (done < nbytes) : (done += 8) {
         if (ptr + 8 > self.tmem.len) return error.Refused;
-        advanceBlock(&ptr, &row, &frac, stride, dxt);
+        advanceBlock(&ptr, &row, &frac, stride, dxt, 8);
     }
     row = origin;
     ptr = origin;
@@ -2170,9 +2133,34 @@ fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     while (done < nbytes) : (done += 8) {
         @memcpy(self.tmem[@intCast(ptr)..][0..8], rdram[src..][0..8]);
         src += 8;
-        advanceBlock(&ptr, &row, &frac, stride, dxt);
+        advanceBlock(&ptr, &row, &frac, stride, dxt, 8);
     }
     self.tiles[@as(u3, @truncate(word >> 24))].block = true;
+}
+
+/// A 64-bit word holds two 32-bit texels, so it moves each half of texture memory by 4 bytes.
+fn loadBlockSplit(self: *Rdp, tile: Tile, from: usize, count: u32, dxt: u32, rdram: []const u8) Error!void {
+    if (count * 4 > self.tmem.len) return error.Refused;
+    const stride = @as(u64, tile.line) * 8;
+    // The first pass only checks, so a refused load writes nothing.
+    for ([_]bool{ false, true }) |write| {
+        var row = @as(u64, tile.address) * 8;
+        var ptr = row;
+        var frac: u32 = 0;
+        var texel: u32 = 0;
+        while (texel < count) : (texel += 1) {
+            const halves = splitAt(ptr + (texel & 1) * 2) orelse return error.Refused;
+            if (write) storeSplit(self, halves, rdram[from + texel * 4 ..][0..4]);
+            if (texel & 1 == 1) advanceBlock(&ptr, &row, &frac, stride, dxt, 4);
+        }
+    }
+}
+
+fn storeSplit(self: *Rdp, halves: Halves, texel: *const [4]u8) void {
+    self.tmem[halves.rg] = texel[0];
+    self.tmem[halves.rg + 1] = texel[1];
+    self.tmem[halves.ba] = texel[2];
+    self.tmem[halves.ba + 1] = texel[3];
 }
 
 fn loadTlut(self: *Rdp, word: u64, rdram: []const u8) Error!void {
@@ -2224,10 +2212,7 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     const row_texels: u32 = @intCast(sh - sl + 1);
     const rows: u32 = @intCast(th - tl + 1);
     if (rows > 2048 or row_texels > 2048) return error.Refused;
-    // The tile may have been set while the image width was still the previous texture. Split from the width being loaded.
-    const split = bpp == 4 and split32Line(tile.size, tile.line, self.tex_width);
-    self.tiles[index].packed16 = split;
-    if (split) return loadSplit(self, tile, sl, tl, sh, th, rdram);
+    if (bpp == 4) return loadSplit(self, tile, sl, tl, sh, th, rdram);
     if (rows > 1 and (tile.line == 0 or @as(u32, tile.line) * 8 < row_texels * bpp)) return error.Refused;
     var t = tl;
     while (t <= th) : (t += 1) {
@@ -2266,11 +2251,7 @@ fn loadSplit(self: *Rdp, tile: Tile, sl: i32, tl: i32, sh: i32, th: i32, rdram: 
         var s = sl;
         while (s <= sh) : (s += 1) {
             const src: usize = @intCast(imageBytes(self.tex_addr, self.tex_width, s, t, 4));
-            const halves = split32(tile, s - sl, t - tl).?;
-            self.tmem[halves.rg] = rdram[src];
-            self.tmem[halves.rg + 1] = rdram[src + 1];
-            self.tmem[halves.ba] = rdram[src + 2];
-            self.tmem[halves.ba + 1] = rdram[src + 3];
+            storeSplit(self, split32(tile, s - sl, t - tl).?, rdram[src..][0..4]);
         }
     }
 }
@@ -2291,11 +2272,16 @@ fn tileAt(tile: Tile, s: i32, t: i32) u64 {
     return @as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s)) * 2;
 }
 
-/// Red and green sit on the tile line. Blue and alpha sit in the other half of texture memory, 2048 bytes away.
-fn split32(tile: Tile, s: i32, t: i32) ?struct { rg: usize, ba: usize } {
+const Halves = struct { rg: usize, ba: usize };
+
+/// Every 32-bit texel is split. Red and green sit on the tile line, which counts two bytes per texel. Blue and alpha sit in the other half of texture memory, 2048 bytes away.
+fn split32(tile: Tile, s: i32, t: i32) ?Halves {
     if (s < 0 or t < 0) return null;
     if (t > 0 and tile.line == 0) return null;
-    const rg = tileAt(tile, s, t);
+    return splitAt(tileAt(tile, s, t));
+}
+
+fn splitAt(rg: u64) ?Halves {
     const ba = rg ^ 0x800;
     if (rg + 2 > 4096 or ba + 2 > 4096) return null;
     return .{ .rg = @intCast(rg), .ba = @intCast(ba) };
@@ -3820,8 +3806,6 @@ test "a 32-bit load splits after the tile was set on the previous image width" {
     @memcpy(m.rdram[0x800..][0..texels.len], &texels);
     m.rdp.tex_width = 1;
     storeTile(&m.rdp, 0x3518020000000000);
-    // Width 1 is unset. The load below sees the real width and splits.
-    try std.testing.expect(!m.rdp.tiles[0].packed16);
     m.rdp.tex_set = true;
     m.rdp.tex_format = 0;
     m.rdp.tex_size = 3;
@@ -3829,7 +3813,6 @@ test "a 32-bit load splits after the tile was set on the previous image width" {
     m.rdp.tex_addr = 0x800;
     // Load tile s 0..3, t 0. Corners are 10.2.
     try loadTile(&m.rdp, 0x340000000000C000, m.rdram);
-    try std.testing.expect(m.rdp.tiles[0].packed16);
     const last = decodeTexel(&m.rdp, m.rdp.tiles[0], 3, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 0x01), last.r);
     try std.testing.expectEqual(@as(u8, 0x02), last.g);
@@ -3837,6 +3820,50 @@ test "a 32-bit load splits after the tile was set on the previous image width" {
     try std.testing.expectEqual(@as(u8, 0x04), last.a);
     try std.testing.expectEqual(@as(u8, 0x01), m.rdp.tmem[6]);
     try std.testing.expectEqual(@as(u8, 0x03), m.rdp.tmem[0x800 + 6]);
+}
+
+/// Eight texels, each byte its own value.
+fn countBytes(m: *machine_mod.Machine) void {
+    for (m.rdram[0x800..][0..32], 0..) |*byte, index| byte.* = @intCast(index + 1);
+}
+
+fn expectCounted(m: *machine_mod.Machine, tile: Tile) !void {
+    for (0..8) |index| {
+        const texel = decodeTexel(&m.rdp, tile, @intCast(index % 4), @intCast(index / 4)) orelse return error.TestUnexpectedResult;
+        const first: u8 = @intCast(index * 4 + 1);
+        try std.testing.expectEqual(Rgb{ .r = first, .g = first + 1, .b = first + 2, .a = first + 3 }, texel);
+    }
+}
+
+test "a 32-bit draw tile set before the image reads what the load tile wrote" {
+    var m = try fresh();
+    defer m.deinit();
+    countBytes(&m);
+    // OoT's title logo sets both tiles while the image is still the previous texture, then loads through tile 7 and draws tile 0.
+    try runList(&m, 0, &.{
+        0x3D10000700000000,
+        0x3518020007080200,
+        0x3518020000080200,
+        0x320000000000C004,
+        0x3D18000300000800,
+        0x340000000700C004,
+    });
+    try expectCounted(&m, m.rdp.tiles[0]);
+}
+
+test "a 32-bit block load reads back through the draw tile" {
+    var m = try fresh();
+    defer m.deinit();
+    countBytes(&m);
+    // The block macro sets an image width of 1 and a load line of 0. A row is two 64-bit words, so dxt is 0x400.
+    try runList(&m, 0, &.{
+        0x3D18000000000800,
+        0x3518000007000000,
+        0x3300000007007400,
+        0x3518020000080200,
+        0x320000000000C004,
+    });
+    try expectCounted(&m, m.rdp.tiles[0]);
 }
 
 test "load tile copies an intensity-alpha byte" {
