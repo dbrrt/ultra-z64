@@ -22,7 +22,10 @@ type Exports = {
   attach_save(kind: number, ptr: number, len: number): number;
 };
 
-const budget = 500_000;
+/** More than one PAL field, so each step ends at a vertical blank. */
+const budget = 1_000_000;
+/** A slow tab drops time after this many fields instead of trying to catch up. */
+const maxFields = 4;
 
 const button = {
   KeyX: 1 << 15,
@@ -59,6 +62,7 @@ let generation = 0;
 let audioCtx: AudioContext | null = null;
 let audioTime = 0;
 let notedStop = false;
+let fieldMs = 1000 / 60;
 const held = new Set<string>();
 
 export function start(): void {
@@ -108,26 +112,38 @@ export function start(): void {
     api.set_pad(buttons, x, y);
   };
 
-  const loop = (mine: number) => {
+  // Fields follow the clock, not the display, so a game runs at the same speed on any screen.
+  const loop = (mine: number, now: number, last: number, owed: number) => {
     if (!api || mine !== generation) return;
-    pad();
-    api.step(budget);
-    draw();
-    pullAudio();
+    owed = Math.min(owed + now - last, fieldMs * maxFields);
+    if (owed >= fieldMs) {
+      pad();
+      const began = performance.now();
+      while (owed >= fieldMs) {
+        api.step(budget);
+        owed -= fieldMs;
+        if (performance.now() - began > fieldMs * 2) owed = 0;
+      }
+      draw();
+      pullAudio();
+    }
     if (api.stopped() !== 0 && !notedStop) {
       notedStop = true;
       say(`${label()} stopped.`);
     }
     saveDown.disabled = api.save_len() === 0;
-    requestAnimationFrame(() => loop(mine));
+    requestAnimationFrame((next) => loop(mine, next, now, owed));
   };
 
   const play = () => {
     const mine = ++generation;
-    requestAnimationFrame(() => loop(mine));
+    // The keys belong to the game now. A focused button would take Enter, which is Start.
+    canvas.focus({ preventScroll: true });
+    requestAnimationFrame((now) => loop(mine, now, now, 0));
   };
 
   window.addEventListener("keydown", (event) => {
+    if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
     if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === " ") {
       event.preventDefault();
     }
@@ -153,7 +169,16 @@ export function start(): void {
   demo.addEventListener("click", () => {
     if (!api) return;
     void ensureAudio();
-    begin(api.open_demo(), "Demo rectangle.");
+    fieldMs = 1000 / 60;
+    const code = api.open_demo();
+    begin(code, "Demo");
+    // The demo cartridge has no readable title.
+    if (code === 0) say("Demo rectangle.");
+  });
+
+  // Choosing the same file again starts it again, with the settings of now.
+  file.addEventListener("click", () => {
+    file.value = "";
   });
 
   file.addEventListener("change", () => {
@@ -176,6 +201,7 @@ export function start(): void {
         return;
       }
       const saveNote = await attachSave(saveKind.value, saveFile.files?.[0] ?? null);
+      fieldMs = 1000 / (video.value === "1" ? 50 : 60);
       begin(0, chosen.name);
       if (saveNote) say(`${label() || chosen.name}. ${saveNote}`);
     });
@@ -267,7 +293,7 @@ async function attachSave(kindValue: string, file: File | null): Promise<string>
 }
 
 async function loadPlayer(): Promise<Exports> {
-  const response = await fetch("/ultra-z64.wasm");
+  const response = await fetch(`${import.meta.env.BASE_URL.replace(/\/?$/, "/")}ultra-z64.wasm`);
   const type = response.headers.get("content-type") ?? "";
   const result = type.includes("wasm")
     ? await WebAssembly.instantiateStreaming(response)

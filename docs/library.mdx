@@ -1,0 +1,64 @@
+---
+title: Zig library
+description: Run a cartridge from your own Zig program.
+icon: package
+---
+
+The `ultra_z64` module has no dependencies. It takes cartridge bytes and an allocator, and it opens no files.
+
+## Add it
+
+```bash
+zig fetch --save git+https://github.com/dbrrt/ultra-z64.git
+```
+
+```zig build.zig
+const ultra_z64_dep = b.dependency("ultra_z64", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("ultra_z64", ultra_z64_dep.module("ultra_z64"));
+```
+
+## Get a frame
+
+```zig
+const std = @import("std");
+const ultra_z64 = @import("ultra_z64");
+
+pub fn firstFrame(gpa: std.mem.Allocator, rom: []const u8) !ultra_z64.run.Outcome {
+    var image = try ultra_z64.restore(gpa, rom, ultra_z64.default_limit);
+    defer image.deinit(gpa);
+
+    const guess = ultra_z64.boot.guess(image.bytes);
+    return ultra_z64.run.launch(
+        gpa,
+        image.bytes,
+        guess.identity,
+        guess.video,
+        guess.memory,
+        1, // vertical blanks
+        2_000_000, // retired instructions
+    );
+}
+```
+
+`restore` puts any of the three byte orders in cartridge order. The result has `pixels`, `width` and `height`. Free it with `deinit`. When `stopped` is true, the processor halted at `pc`.
+
+A run ends at the first limit it reaches. Pass `null` for one of them to leave it out.
+
+## Run a game live
+
+`run.watch` takes the same arguments and a `run.Host`, a set of callbacks:
+
+| Field | Called |
+| --- | --- |
+| `show` | With each frame. Return `false` to stop |
+| `pad` | For the buttons and stick |
+| `audio` | With big-endian 16-bit stereo samples. Optional |
+
+The library does not keep time. Your `show` callback decides how long a frame stays up.
+
+## Repeatable runs
+
+The library reads no clock, starts no thread and uses no network. The same bytes, input and limits give the same frame every time, which makes it useful for tests.

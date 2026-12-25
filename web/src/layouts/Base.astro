@@ -1,0 +1,53 @@
+---
+import "@fontsource-variable/fredoka";
+import "@fontsource-variable/figtree";
+import "../styles/site.css";
+import { docs, home, play, repo } from "../links";
+
+interface Props {
+  title: string;
+  description: string;
+}
+const { title, description } = Astro.props;
+const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    {canonical && <link rel="canonical" href={canonical} />}
+    <link rel="icon" type="image/png" href={`${home}icon.png`} />
+  </head>
+  <body>
+    <header class="band bar">
+      <a class="brand" href={home}><img src={`${home}icon.png`} alt="" width="40" height="40" />ultra-z64</a>
+      <nav aria-label="Main">
+        <a href={`${home}#titles`}>Titles</a>
+        <a href={`${home}#speed`}>Speed</a>
+        <a href={`${home}#features`}>Features</a>
+        <a href={docs()}>Docs</a>
+        <a href={repo}>GitHub</a>
+      </nav>
+    </header>
+    <main><slot /></main>
+    <footer class="band">
+      <nav aria-label="Footer">
+        <a href={play}>Browser player</a>
+        <a href={docs("quickstart")}>Quickstart</a>
+        <a href={docs("titles")}>Titles</a>
+        <a href={docs("library")}>Zig library</a>
+        <a href={`${repo}/blob/main/LICENSE`}>GPL-2.0 license</a>
+      </nav>
+      <p>
+        ultra-z64 is an independent project, not affiliated with Nintendo. It contains no games and no Nintendo boot
+        code. Game names and pictures belong to their owners.
+      </p>
+    </footer>
+  </body>
+</html>

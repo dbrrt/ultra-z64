@@ -1,0 +1,22 @@
+---
+title: Saves
+description: Which save types exist, and what happens to them when you quit.
+icon: save
+---
+
+<Warning>
+  The desktop command does not write saves to disk. Progress is lost when you close the window. To keep a save, use the browser player and download it.
+</Warning>
+
+| Type | Size |
+| --- | --- |
+| EEPROM, 4 Kbit | 512 bytes |
+| EEPROM, 16 Kbit | 2,048 bytes |
+| SRAM | 32,768 bytes |
+| Flash | 131,072 bytes |
+
+The command chooses the type from header byte `0x18`, or from the game code for [some titles](/titles). In the browser you choose it. A save file must have exactly the size in the table. The browser offers 4 Kbit EEPROM only.
+
+The controller also has a 32 KiB Controller Pak, which starts freshly formatted on each run.
+
+In your own program, the caller owns the save bytes. Pass them to `Machine.attachSave` and write them wherever you like.

@@ -1,0 +1,46 @@
+---
+title: Quickstart
+description: Build ultra-z64 and open a cartridge.
+icon: rocket
+---
+
+To try it without installing anything, use the [browser player](/browser). The desktop version is faster.
+
+<Steps>
+  <Step title="Install Zig">
+    Get [Zig 0.16 or 0.17](https://ziglang.org/download/). The build needs nothing else. On Linux, the window uses GTK 4 and the sound uses ALSA, which most desktops already have.
+  </Step>
+  <Step title="Get the source">
+    ```bash
+    git clone https://github.com/dbrrt/ultra-z64
+    cd ultra-z64
+    ```
+  </Step>
+  <Step title="Open the window">
+    ```bash
+    zig build -Doptimize=ReleaseFast run -- window
+    ```
+
+    Choose **File**, then **Open ROM**. If you have [just](https://just.systems), `just dev` does the same.
+  </Step>
+</Steps>
+
+To start a cartridge directly:
+
+```bash
+zig build -Doptimize=ReleaseFast run -- run game.z64 --window
+```
+
+The program is also in `zig-out/bin/ultra-z64`, and the other pages call it `ultra-z64`.
+
+## Check the build without a cartridge
+
+`demo` draws a small red and green rectangle and writes it as an image:
+
+```bash
+ultra-z64 demo --frames 1 --out frame.ppm
+```
+
+<Info>
+  `cannot open a window` means GTK 4 or a display is missing. Writing frames with `--out` still works.
+</Info>

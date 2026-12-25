@@ -1,0 +1,25 @@
+---
+title: Browser player
+description: Run a cartridge in a web page.
+icon: globe
+---
+
+The [browser player](https://dbrrt.github.io/ultra-z64/play/) is the same emulator compiled to WebAssembly. The cartridge file is read by the page and is not uploaded.
+
+1. Set the memory, video standard, boot chip and save type. [Titles](/titles#settings) lists them for some games.
+2. To continue from a save, choose the save file.
+3. Choose the cartridge file. The game starts.
+
+Settings apply when a cartridge is chosen. To change one, set it and choose the file again. **Demo** draws a small rectangle and needs no file.
+
+**Download save** becomes available when a save type is set. Nothing is kept when you close the page, so download it first.
+
+## Build it
+
+```bash
+cd web
+npm ci
+npm run dev
+```
+
+This compiles the WebAssembly file and serves the site at `http://localhost:4321/play/`.

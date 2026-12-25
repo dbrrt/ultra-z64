@@ -1,0 +1,101 @@
+---
+import Base from "../layouts/Base.astro";
+import { docs } from "../links";
+---
+
+<Base
+  title="Play in the browser - ultra-z64"
+  description="Run a Nintendo 64 cartridge image in the browser with ultra-z64. The file stays on your machine."
+>
+  <section class="band player">
+    <h1>Browser player</h1>
+    <p class="lead">
+      Choose a cartridge image to start it. The file stays on this machine. Demo needs no cartridge: it draws a small
+      red and green rectangle.
+    </p>
+    <div class="stage">
+      <canvas id="screen" width="640" height="480" tabindex="0" aria-label="Game screen"></canvas>
+      <p id="status" role="status">Loading the player…</p>
+    </div>
+  <form>
+    <button class="button" id="demo" type="button" disabled>Demo</button>
+    <label>
+      Cartridge file
+      <input id="rom" type="file" accept=".z64,.n64,.v64,.rom" disabled />
+    </label>
+    <label>
+      Memory
+      <select id="memory">
+        <option value="4" selected>4 MiB</option>
+        <option value="8">8 MiB</option>
+      </select>
+    </label>
+    <label>
+      Video
+      <select id="video">
+        <option value="0" selected>NTSC</option>
+        <option value="1">PAL</option>
+        <option value="2">MPAL</option>
+      </select>
+    </label>
+    <label>
+      Boot chip (CIC)
+      <select id="cic">
+        <option value="0" selected>homebrew</option>
+        <option value="6101">6101</option>
+        <option value="6102">6102</option>
+        <option value="6103">6103</option>
+        <option value="6105">6105</option>
+        <option value="6106">6106</option>
+        <option value="7102">7102</option>
+      </select>
+    </label>
+    <label>
+      Save type
+      <select id="save-kind">
+        <option value="255" selected>none</option>
+        <option value="0">header</option>
+        <option value="1">EEPROM</option>
+        <option value="2">SRAM</option>
+        <option value="3">Flash</option>
+      </select>
+    </label>
+    <label>
+      Save file
+      <input id="save-file" type="file" />
+    </label>
+    <button class="button plain" id="save-down" type="button" disabled>Download save</button>
+  </form>
+    <p>
+      Settings apply when you choose the file, so set them first. <a href={docs("titles")}>Find the settings for a title</a>.
+    </p>
+    <p class="keys">
+      <span><kbd>Arrows</kbd> pad</span>
+      <span><kbd>WASD</kbd> stick</span>
+      <span><kbd>X</kbd> A</span>
+      <span><kbd>C</kbd> B</span>
+      <span><kbd>Z</kbd> Z</span>
+      <span><kbd>Enter</kbd> Start</span>
+      <span><kbd>Q</kbd> L</span>
+      <span><kbd>E</kbd> R</span>
+      <span><kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> C buttons</span>
+    </p>
+  </section>
+</Base>
+
+<script>
+  import { start } from "../scripts/play.ts";
+  start();
+</script>
+
+<style>
+  .player { padding-top: 28px; background: linear-gradient(var(--sun), #ff8f3a); }
+  .stage { margin: 28px 0; padding: clamp(12px, 2vw, 24px); border-radius: 28px; background: linear-gradient(#4a4b53, #2d2e34); box-shadow: inset 0 3px 0 #6a6b74; }
+  canvas { display: block; width: min(100%, 800px); aspect-ratio: 4 / 3; margin: 0 auto; border-radius: 12px; background: #000; image-rendering: pixelated; }
+  #status { min-height: 1.5em; margin: 14px auto 0; color: #fff; text-align: center; }
+  form { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; margin-bottom: 18px; }
+  label { display: grid; gap: 5px; font-weight: 600; font-size: 0.95rem; }
+  select, input { min-height: 50px; max-width: 100%; padding: 10px 12px; border: 2px solid var(--ink); border-radius: 12px; background: var(--paper); color: var(--ink); font: 16px "Figtree Variable", system-ui, sans-serif; }
+  .keys { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 18px; max-width: none; }
+  kbd { padding: 2px 8px; border-radius: 6px; background: var(--ink); color: #fff; font: 14px var(--mono); }
+</style>

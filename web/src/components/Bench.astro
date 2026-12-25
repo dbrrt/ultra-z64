@@ -1,0 +1,226 @@
+---
+import type { ImageMetadata } from "astro";
+import { Image } from "astro:assets";
+import bench from "../data/bench.json";
+import { docs, repo } from "../links";
+
+const budget = 1000 / 60;
+const seconds = bench.frames / 60;
+const series = [
+  { key: "native", name: "Linux command", color: "var(--red)", ...bench.native },
+  { key: "wasm", name: "WebAssembly", color: "var(--blue)", ...bench.wasm },
+];
+const bars = [
+  ...series.map(({ name, fps, color }) => ({ name, fps, color })),
+  { name: "Nintendo 64", fps: 60, color: "#8b8783" },
+];
+const top = Math.max(...bars.map((bar) => bar.fps));
+
+// The plot is drawn in percent, so it fits any width. Text is HTML beside it and does not stretch.
+const peak = Math.max(budget, ...series.flatMap((line) => line.ms));
+const step = 5;
+const limit = Math.ceil((peak * 1.05) / step) * step;
+const ticks = Array.from({ length: limit / step + 1 }, (_, i) => i * step);
+const x = (at: number) => ((at + 0.5) / seconds) * 100;
+const y = (ms: number) => 100 - (ms / limit) * 100;
+const points = (ms: number[]) => ms.map((value, at) => `${x(at).toFixed(2)},${y(value).toFixed(2)}`).join(" ");
+
+const files = import.meta.glob<{ default: ImageMetadata }>("../assets/bench/*.png", { eager: true });
+const shots = Object.entries(files)
+  .map(([path, file]) => ({ at: Number(path.match(/(\d+)\.png$/)![1]), image: file.default }))
+  .sort((a, b) => a.at - b.at);
+
+const day = new Date(`${bench.date}T00:00:00Z`).toLocaleDateString("en-GB", {
+  day: "numeric", month: "long", year: "numeric", timeZone: "UTC",
+});
+---
+
+<section class="band" id="speed">
+  <h2>{(bench.native.fps / 60).toFixed(1)} times full speed, on one core</h2>
+  <p class="lead">
+    The first minute of Super Mario 64, run as fast as it will go. No JIT and no graphics card: the emulator interprets
+    each scanline in one go and draws in software.
+  </p>
+
+  <div class="panels">
+    <div>
+      <h3>Average frames a second</h3>
+      <ul>
+        {bars.map((bar) => (
+          <li>
+            <span>{bar.name}</span><b>{bar.fps}</b>
+            <i style={`width:${(bar.fps / top) * 100}%;background:${bar.color}`}></i>
+          </li>
+        ))}
+      </ul>
+    </div>
+
+    <div>
+      <h3>Time to make each frame</h3>
+      <p class="legend">
+        {series.map((line) => <span><i style={`background:${line.color}`}></i>{line.name}</span>)}
+        <span>Lower is faster</span>
+      </p>
+      <div class="chart">
+        <div class="ticks" aria-hidden="true">
+          {ticks.map((tick) => <span style={`top:${y(tick)}%`}>{tick}{tick === limit && " ms"}</span>)}
+        </div>
+        <div
+          class="plot" id="bench-plot" tabindex="0" role="group"
+          aria-label="Milliseconds a frame over the first minute. Use the left and right arrow keys to read each second."
+          data-lines={JSON.stringify(series.map(({ name, color, ms }) => ({ name, color, ms })))}
+          data-limit={limit}
+        >
+          <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            {ticks.map((tick) => <line class="grid" x1="0" x2="100" y1={y(tick)} y2={y(tick)} />)}
+            <line class="budget" x1="0" x2="100" y1={y(budget)} y2={y(budget)} />
+            {series.map((line) => <polyline points={points(line.ms)} style={`stroke:${line.color}`} />)}
+          </svg>
+          <span class="name" style={`top:${y(budget)}%`}>Full speed: 16.7 ms</span>
+          <div class="cross" hidden></div>
+          <div class="tip" role="status" hidden></div>
+        </div>
+        <div class="axis" aria-hidden="true">
+          {[0, 15, 30, 45, 60].map((at) => <span style={`left:${(at / seconds) * 100}%`}>{at}{at === 60 && " s"}</span>)}
+        </div>
+      </div>
+      <ol class="film">
+        {shots.map((shot) => (
+          <li><Image src={shot.image} alt={`Frame at ${shot.at} seconds`} loading="eager" /><span>{shot.at} s</span></li>
+        ))}
+      </ol>
+    </div>
+  </div>
+
+  <p class="note">
+    {bench.frames.toLocaleString("en")} frames without a window, on an {bench.cpu}, {day}. WebAssembly ran in Node.js
+    {bench.node.split(".")[0]}; a page also has to draw, so it has less to spare. Each value is the middle of three runs.
+    <a href={docs("performance")}>How to measure it</a>, and <a href={`${repo}/tree/main/bench`}>the benchmark's source</a>.
+  </p>
+  <details>
+    <summary>Show the numbers</summary>
+    <div class="scroll" tabindex="0">
+      <table>
+        <caption>Milliseconds a frame. Full speed is 16.7 or less.</caption>
+        <thead><tr><th scope="col">Second</th>{series.map((line) => <th scope="col">{line.name}</th>)}</tr></thead>
+        <tbody>
+          {series[0]!.ms.map((_, at) => (
+            <tr><th scope="row">{at + 1}</th>{series.map((line) => <td>{line.ms[at]!.toFixed(2)}</td>)}</tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+
+<script>
+  const plot = document.querySelector<HTMLElement>("#bench-plot");
+  const cross = plot?.querySelector<HTMLElement>(".cross");
+  const tip = plot?.querySelector<HTMLElement>(".tip");
+  if (plot && cross && tip) {
+    const lines: { name: string; color: string; ms: number[] }[] = JSON.parse(plot.dataset.lines ?? "[]");
+    const limit = Number(plot.dataset.limit);
+    const count = lines[0]?.ms.length ?? 0;
+    let at = 0;
+
+    const show = (next: number) => {
+      at = Math.max(0, Math.min(count - 1, next));
+      const left = ((at + 0.5) / count) * 100;
+      cross.style.left = `${left}%`;
+      cross.replaceChildren(
+        ...lines.map((line) => {
+          const dot = document.createElement("i");
+          dot.style.top = `${100 - ((line.ms[at] ?? 0) / limit) * 100}%`;
+          dot.style.background = line.color;
+          return dot;
+        }),
+      );
+      const head = document.createElement("span");
+      head.textContent = `Second ${at + 1}`;
+      tip.replaceChildren(
+        head,
+        ...lines.map((line) => {
+          const row = document.createElement("span");
+          const key = document.createElement("i");
+          const value = document.createElement("b");
+          const ms = line.ms[at] ?? 0;
+          key.style.background = line.color;
+          value.textContent = `${ms.toFixed(1)} ms`;
+          row.append(key, value, ` ${line.name}, ${Math.round(1000 / ms).toLocaleString("en")} fps`);
+          return row;
+        }),
+      );
+      cross.hidden = tip.hidden = false;
+      const room = plot.clientWidth - tip.offsetWidth;
+      const want = (left / 100) * plot.clientWidth + (left > 50 ? -tip.offsetWidth - 12 : 12);
+      tip.style.left = `${Math.max(0, Math.min(room, want))}px`;
+    };
+    const hide = () => {
+      cross.hidden = tip.hidden = true;
+    };
+
+    const point = (event: PointerEvent) => {
+      const box = plot.getBoundingClientRect();
+      show(Math.floor(((event.clientX - box.left) / box.width) * count));
+    };
+    plot.addEventListener("pointermove", point);
+    plot.addEventListener("pointerdown", point);
+    plot.addEventListener("pointerleave", hide);
+    plot.addEventListener("focus", () => show(at));
+    plot.addEventListener("blur", hide);
+    plot.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowRight") show(at + 1);
+      else if (event.key === "ArrowLeft") show(at - 1);
+      else return;
+      event.preventDefault();
+    });
+  }
+</script>
+
+<style>
+  .panels { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2.1fr); gap: 40px clamp(32px, 5vw, 72px); margin-top: 40px; }
+  ul, ol { margin: 0; padding: 0; list-style: none; }
+  ul { display: grid; gap: 24px; margin-top: 24px; }
+  ul li { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 6px 16px; font-weight: 600; }
+  ul b { font: 600 2.3rem/1 var(--title); }
+  ul li i { grid-column: 1 / -1; height: 24px; border-radius: 0 4px 4px 0; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-top: 10px; font-size: 0.94rem; }
+  .legend i, .tip i { display: inline-block; width: 18px; height: 3px; margin-right: 8px; vertical-align: middle; border-radius: 2px; }
+  .chart { position: relative; margin-top: 18px; padding: 0 0 30px 48px; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .ticks { position: absolute; inset: 0 auto 30px 0; width: 40px; }
+  .ticks span { position: absolute; right: 0; line-height: 1; transform: translateY(-50%); white-space: nowrap; }
+  .plot { position: relative; height: clamp(220px, 28vw, 320px); touch-action: pan-y; cursor: crosshair; }
+  svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  svg * { vector-effect: non-scaling-stroke; }
+  .grid { stroke: #e6dcc8; stroke-width: 1; }
+  .budget { stroke: #5d5a57; stroke-width: 1.5; stroke-dasharray: 6 4; }
+  polyline { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .name { position: absolute; left: 0; padding: 0 6px 3px 0; font-weight: 600; transform: translateY(-100%); }
+  .axis { position: relative; height: 0; }
+  .axis span { position: absolute; top: 8px; transform: translateX(-50%); white-space: nowrap; }
+  .axis span:first-child { transform: none; }
+  .axis span:last-child { transform: translateX(-100%); }
+
+  .cross { position: absolute; inset: 0 auto; width: 1px; background: var(--ink); pointer-events: none; }
+  .cross :global(i) { position: absolute; left: 0; width: 12px; height: 12px; border: 2px solid var(--paper); border-radius: 50%; transform: translate(-50%, -50%); }
+  .tip { position: absolute; top: 8px; display: grid; gap: 2px; padding: 10px 14px; border-radius: 10px; background: var(--ink); color: #fff; line-height: 1.4; white-space: nowrap; pointer-events: none; }
+  .tip :global(i) { display: inline-block; width: 14px; height: 3px; margin-right: 8px; vertical-align: middle; border-radius: 2px; }
+  [hidden] { display: none; }
+
+  .film { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 14px 0 0 48px; font-size: 14px; }
+  .film :global(img) { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #000; }
+  .film span { display: block; margin-top: 4px; }
+
+  .note { margin-top: 32px; max-width: 78ch; font-size: 0.95rem; }
+  details { margin-top: 14px; }
+  summary { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; cursor: pointer; text-decoration: underline; }
+  .scroll { max-height: 360px; overflow: auto; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  caption { padding: 0 0 8px; text-align: left; }
+  th, td { padding: 6px 24px 6px 0; border-bottom: 1px solid #e6dcc8; text-align: right; }
+  thead th { position: sticky; top: 0; background: var(--paper); }
+
+  @media (max-width: 900px) { .panels { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 520px) { .chart { padding-left: 34px; } .ticks { width: 26px; } .film { margin-left: 0; gap: 5px; } }
+</style>
