@@ -1,0 +1,27 @@
+---
+title: Architecture
+description: How the source is laid out, and what a run does.
+icon: cpu
+---
+
+| Folder | What is in it |
+| --- | --- |
+| `src/cart` | Cartridge image, header, boot and saves |
+| `src/cpu` | VR4300 interpreter, system and floating-point coprocessors, TLB |
+| `src/bus` | Memory map, cartridge DMA, controllers and interrupts |
+| `src/rsp` | Signal processor and its vector unit |
+| `src/rdp` | Software rasteriser |
+| `src/video`, `src/audio` | Video and audio interfaces |
+| `src/machine` | The machine, and the loop that runs it |
+| `src/host` | GTK and AppKit windows |
+| `src/cli.zig`, `src/wasm.zig` | The command and the browser build |
+
+## What a run does
+
+1. `restore` puts the cartridge in its original byte order.
+2. `boot` copies the game to memory and sets the state that the console's boot code would leave. It runs no Nintendo boot code.
+3. The processor runs to the end of a scanline, then the video line moves.
+4. When the game starts an RSP task, the RSP runs it and the RDP draws into memory.
+5. At the vertical blank, the picture is copied out, and the host shows it and reads the controller.
+
+One instruction advances the timer by one. That is a simple model of time, not a cycle-accurate one.

@@ -1,0 +1,37 @@
+---
+title: ultra-z64
+sidebarTitle: Introduction
+description: A Nintendo 64 emulator in pure Zig, for Linux, macOS and the browser.
+icon: book-open
+---
+
+ultra-z64 runs Nintendo 64 cartridge images. It is a Zig library with three ways to use it: a desktop window, a command that writes frames to a file, and a browser player.
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build it and open a cartridge.
+  </Card>
+  <Card title="Titles" icon="library" href="/titles">
+    What runs, and the settings each game needs.
+  </Card>
+  <Card title="Performance" icon="gauge" href="/performance">
+    172 frames a second in Super Mario 64, and how to measure yours.
+  </Card>
+  <Card title="Zig library" icon="package" href="/library">
+    Run a cartridge from your own program.
+  </Card>
+</Columns>
+
+## What it emulates
+
+- **Processor:** the VR4300's integer and floating-point instructions, exceptions, timers and 32-entry TLB.
+- **Graphics:** an RSP with its vector unit runs the game's own microcode, and a software RDP draws the pixels.
+- **Sound:** 16-bit stereo audio.
+- **Saves:** EEPROM, SRAM, Flash and a Controller Pak, all [kept in memory](/saves).
+- **Cartridges:** `.z64`, `.n64` and `.v64` byte orders, up to 64 MiB.
+
+It has no dynamic recompiler, GPU renderer, 64DD, Rumble Pak or Transfer Pak.
+
+<Note>
+  ultra-z64 includes no games and no Nintendo boot code. You supply the cartridge image.
+</Note>

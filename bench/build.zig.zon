@@ -1,0 +1,8 @@
+.{
+    .name = .ultra_z64_bench,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.16.0",
+    .fingerprint = 0x878d86a271e6093,
+    .dependencies = .{ .ultra_z64 = .{ .path = ".." } },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

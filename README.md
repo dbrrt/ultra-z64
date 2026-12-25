@@ -13,6 +13,8 @@
 </p>
 
 <p align="center">
+  <a href="https://dbrrt.github.io/ultra-z64/">Website</a> ·
+  <a href="https://dbrrt.github.io/ultra-z64/docs/">Docs</a> ·
   <a href="#install">Install</a> ·
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick start</a> ·
@@ -104,6 +106,7 @@ Clone the repo, then run a task.
 | `zig build test` | Run the tests |
 | `zig build run -- …` | Run the ultra-z64 command |
 | `zig build wasm` | Build the browser player |
+| `just site` | Build the website and docs into `web/dist`. Needs Node.js and [omint](https://github.com/dbrrt/openmint) |
 | `just rebuild` | Delete the Zig cache and open Super Mario 64 |
 
 ## License

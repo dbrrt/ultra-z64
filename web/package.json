@@ -11,6 +11,8 @@
     "prebuild": "npm run wasm"
   },
   "dependencies": {
+    "@fontsource-variable/figtree": "^6.0.0",
+    "@fontsource-variable/fredoka": "^6.0.0",
     "astro": "^5.16.0"
   }
 }

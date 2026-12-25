@@ -1,0 +1,31 @@
+---
+title: Development
+description: Build, test and change ultra-z64 and this site.
+icon: hammer
+---
+
+| Task | What it does |
+| --- | --- |
+| `zig build` | Builds `zig-out/bin/ultra-z64` |
+| `zig build test` | Runs the tests |
+| `zig build run -- …` | Runs the command |
+| `zig build wasm` | Builds the browser player |
+| `just dev` | Opens the window |
+| `node bench/run.mjs FILE` | [Times a cartridge](/performance#measure-your-machine) |
+| `just site` | Builds this site into `web/dist` |
+
+The tests need no cartridge. They use small programs that the source builds itself. CI runs them on Zig 0.16 and 0.17.
+
+## The site
+
+The home page and the browser player are in `web/`, built with [Astro](https://astro.build). These pages are in `docs/`, built with [OpenMint](https://github.com/dbrrt/openmint). `just site` needs Node.js and the `omint` program. Set `OMINT` if it is not on your `PATH`:
+
+```bash
+OMINT=~/openmint/zig-out/bin/omint just site
+```
+
+To edit the docs with reload on save, run `omint dev docs`.
+
+## License
+
+ultra-z64 is licensed under [GPL-2.0](https://github.com/dbrrt/ultra-z64/blob/main/LICENSE), and so are contributions.

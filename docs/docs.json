@@ -1,0 +1,27 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "ultra-z64",
+  "description": "A Nintendo 64 emulator in pure Zig.",
+  "theme": "mint",
+  "version": 2,
+  "colors": { "primary": "#C42B27", "light": "#FFB521" },
+  "fonts": { "heading": { "family": "Fredoka" }, "body": { "family": "Figtree" } },
+  "icons": { "library": "lucide" },
+  "favicon": "/icon.png",
+  "seo": { "metatags": { "canonical": "https://dbrrt.github.io/ultra-z64/docs" } },
+  "navbar": {
+    "links": [
+      { "label": "Home", "href": "https://dbrrt.github.io/ultra-z64/" },
+      { "label": "Play", "href": "https://dbrrt.github.io/ultra-z64/play/" },
+      { "type": "github", "href": "https://github.com/dbrrt/ultra-z64" }
+    ]
+  },
+  "footer": { "socials": { "github": "https://github.com/dbrrt/ultra-z64" } },
+  "navigation": {
+    "groups": [
+      { "group": "Get started", "icon": "rocket", "pages": ["index", "quickstart", "titles", "performance"] },
+      { "group": "Play", "icon": "gamepad-2", "pages": ["command", "controls", "browser", "saves"] },
+      { "group": "Build on it", "icon": "blocks", "pages": ["library", "architecture", "development"] }
+    ]
+  }
+}

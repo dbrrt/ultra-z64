@@ -1,0 +1,49 @@
+---
+title: Command
+description: The ultra-z64 commands and their options.
+icon: terminal
+---
+
+| Command | What it does |
+| --- | --- |
+| `ultra-z64 window` | Opens the window. Choose a cartridge from **File** |
+| `ultra-z64 run FILE` | Starts a cartridge |
+| `ultra-z64 demo` | Draws the built-in rectangle |
+| `ultra-z64 header FILE` | Prints the cartridge header |
+| `ultra-z64 --help` | Lists the commands |
+| `ultra-z64 --version` | Prints the version |
+
+## Options of run
+
+`run` needs `--window` or `--out`.
+
+| Option | What it does |
+| --- | --- |
+| `--window` | Shows the game and plays its sound. It runs until you close it |
+| `--out PATH` | Writes the last frame as a PPM image |
+| `--frames N` | Stops after N frames |
+| `--instructions N` | Stops after N instructions. Without a window the default is 2,000,000 |
+| `--cic ID` | Boot chip: `6101`, `6102`, `6103`, `6105`, `6106`, `7102` or `homebrew` |
+| `--memory N` | Memory in MiB, `4` or `8` |
+| `--video ntsc\|pal\|mpal` | Video standard |
+
+`--cic`, `--memory` and `--video` are read from the cartridge when you leave them out. `demo` takes `--window`, `--out`, `--frames` and `--instructions`.
+
+## Capture a frame
+
+```bash
+ultra-z64 run game.z64 --frames 600 --instructions 700000000 --out frame.ppm
+```
+
+A full NTSC frame is 781,200 instructions, so allow at least that many for each frame.
+
+## Errors
+
+Errors go to standard error and the exit code is 1.
+
+| Message | Meaning |
+| --- | --- |
+| `cannot open a window` | GTK 4 or a display is missing, or the system is not Linux or macOS |
+| `rejected image` | The file is too short, or its length does not fit its byte order |
+| `image exceeds limit` | The file is larger than 64 MiB |
+| `stopped at 0x…` | The game made an access that ultra-z64 does not support. [Report it](/titles#report-a-title) |

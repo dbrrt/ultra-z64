@@ -1,0 +1,54 @@
+:root {
+  color-scheme: light;
+  --ink: #26272c;
+  --shell: #3a3b42;
+  --sun: #ffb521;
+  --paper: #fffaf0;
+  --red: #d9302c;
+  --blue: #2563c9;
+  --green: #2a8c48;
+  --title: "Fredoka Variable", "Trebuchet MS", sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; min-width: 0; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 17px/1.55 "Figtree Variable", system-ui, sans-serif;
+}
+img { max-width: 100%; height: auto; }
+a { color: inherit; text-underline-offset: 0.2em; }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
+.dark :focus-visible, footer :focus-visible { outline-color: var(--sun); }
+h1, h2, h3 { margin: 0; font-family: var(--title); font-weight: 600; line-height: 1.08; text-wrap: balance; }
+h1 { font-size: clamp(2.4rem, 5.2vw, 3.6rem); }
+h2 { font-size: clamp(1.9rem, 3.6vw, 2.6rem); }
+h3 { font-size: 1.35rem; }
+p { margin: 0; max-width: 64ch; }
+code { font-family: var(--mono); font-size: 0.92em; overflow-wrap: anywhere; }
+pre { margin: 0; padding: 20px; overflow-x: auto; border-radius: 14px; background: #17181b; color: #f6f1e6; font: 15px/1.7 var(--mono); }
+pre code { font-size: 1em; overflow-wrap: normal; }
+
+.band { padding: clamp(44px, 6vw, 88px) max(5vw, 18px, calc((100vw - 1200px) / 2)); }
+.dark { background: var(--ink); color: #fff; }
+.lead { margin-top: 14px; font-size: 1.12rem; }
+
+.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 28px; padding-block: 12px; background: var(--sun); }
+.brand { display: inline-flex; align-items: center; gap: 10px; font: 600 1.35rem var(--title); text-decoration: none; }
+.brand img { border-radius: 23%; }
+.bar nav, footer nav { display: flex; flex-wrap: wrap; gap: 0 22px; }
+.bar nav a, footer nav a { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; text-decoration: none; }
+.bar nav a:hover, footer nav a:hover { text-decoration: underline; }
+
+.button { display: inline-flex; align-items: center; justify-content: center; min-height: 50px; padding: 0 24px; border: 0; border-radius: 25px; background: var(--red); color: #fff; font: 600 1.08rem var(--title); text-decoration: none; cursor: pointer; }
+.button:hover { background: #b92320; }
+.button.plain { background: var(--ink); }
+.button.plain:hover { background: #000; }
+.button:disabled { opacity: 0.5; cursor: default; }
+
+footer { background: #17181b; color: #e9e4d9; padding-block: 34px !important; }
+footer p { margin-top: 14px; font-size: 0.94rem; color: #b9b4aa; }
+
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

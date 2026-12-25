@@ -1,155 +1,131 @@
 ---
+import { Image } from "astro:assets";
+import Bench from "../components/Bench.astro";
+import bench from "../data/bench.json";
+import Base from "../layouts/Base.astro";
+import icon from "../../../assets/icon.png";
+import mk64 from "../../../assets/mk64.png";
+import sm64Logo from "../assets/sm64-logo.png";
+import sm64 from "../assets/sm64-title.png";
+import { docs, play, repo } from "../links";
+
+const ratio = (bench.native.fps / 60).toFixed(1);
+
+const fixes = [
+  { name: "The Legend of Zelda: Ocarina of Time", text: "Boot state for its RSP check, and its 32 KiB SRAM." },
+  { name: "Paper Mario", text: "TLB-mapped overlays, and its Flash save." },
+  { name: "Excitebike 64", text: "Boot words it checks for, and its 16 Kbit EEPROM." },
+];
+
+const features = [
+  { title: "The whole processor", text: "VR4300 integer and floating-point instructions, exceptions, timers and the 32-entry TLB." },
+  { title: "Graphics run, not guessed", text: "The game's own microcode runs on an emulated RSP, and a software RDP draws the pixels." },
+  { title: "Sound and saves", text: "Stereo audio, EEPROM, SRAM, Flash, and a Controller Pak in memory." },
+  { title: "Opens what you have", text: "Reads .z64, .n64 and .v64 byte orders. The command picks the boot chip, video standard and memory size." },
+  { title: "Same input, same frame", text: "The library reads no clock and starts no thread, so a run can be repeated exactly." },
+  { title: "A library first", text: "A Zig module with no dependencies. The desktop window and browser player are built on it." },
+];
 ---
 
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ultra-z64</title>
-    <style>
-      :root {
-        color-scheme: dark;
-        --bg: #16130f;
-        --ink: #f4efe6;
-        --muted: #b7ad9f;
-        --line: #3c342b;
-        --fill: #221c17;
-        --accent: #e23d2b;
-      }
-      * { box-sizing: border-box; }
-      body {
-        margin: 0;
-        min-height: 100vh;
-        background: var(--bg);
-        color: var(--ink);
-        font: 17px/1.45 "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
-      }
-      main {
-        width: min(880px, calc(100% - 32px));
-        margin: 0 auto;
-        padding: 36px 0 72px;
-      }
-      h1 {
-        margin: 0;
-        font-size: 2rem;
-        font-weight: 600;
-        letter-spacing: -0.03em;
-      }
-      p { margin: 8px 0 0; color: var(--muted); max-width: 62ch; }
-      .stage {
-        margin-top: 28px;
-        padding: 16px;
-        background: #000;
-        border: 1px solid var(--line);
-      }
-      canvas {
-        display: block;
-        width: min(100%, 640px);
-        height: auto;
-        margin: 0 auto;
-        background: #000;
-        image-rendering: pixelated;
-      }
-      form {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 10px 14px;
-        align-items: end;
-        margin-top: 18px;
-      }
-      label { display: grid; gap: 4px; color: var(--muted); font-size: 0.85rem; }
-      button, select, input[type="file"] { font: inherit; color: var(--ink); }
-      button, select {
-        background: var(--fill);
-        border: 1px solid var(--line);
-        border-radius: 4px;
-        padding: 8px 12px;
-      }
-      button { background: var(--accent); border-color: var(--accent); color: #1a0b08; font-weight: 600; }
-      button:disabled, input:disabled { opacity: 0.45; }
-      #status { min-height: 1.4em; margin-top: 14px; }
-      kbd {
-        font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-        font-size: 0.85em;
-        border: 1px solid var(--line);
-        padding: 0 0.35em;
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>ultra-z64</h1>
-      <p>
-        A Nintendo 64 emulator in pure Zig. The demo needs no cartridge.
-        A file you choose stays on this machine.
+<Base
+  title="ultra-z64: a Nintendo 64 emulator in pure Zig"
+  description={`A Nintendo 64 emulator in pure Zig for Linux, macOS and the browser. It runs Super Mario 64 at ${ratio} times the console's frame rate.`}
+>
+  <section class="band hero">
+    <div>
+      <h1>A Nintendo 64 emulator in pure Zig</h1>
+      <p class="lead">
+        Play on Linux, macOS or in the browser. Super Mario 64 runs at {bench.native.fps} frames a second on a laptop,
+        {ratio} times the console's rate, with no JIT and no GPU.
       </p>
-      <div class="stage">
-        <canvas id="screen" width="640" height="480"></canvas>
-      </div>
-      <form>
-        <button id="demo" type="button" disabled>Demo</button>
-        <label>
-          Cartridge
-          <input id="rom" type="file" accept=".z64,.n64,.v64,.rom" disabled />
-        </label>
-        <label>
-          Memory
-          <select id="memory">
-            <option value="4" selected>4 MiB</option>
-            <option value="8">8 MiB</option>
-          </select>
-        </label>
-        <label>
-          Video
-          <select id="video">
-            <option value="0" selected>NTSC</option>
-            <option value="1">PAL</option>
-            <option value="2">MPAL</option>
-          </select>
-        </label>
-        <label>
-          CIC
-          <select id="cic">
-            <option value="0" selected>homebrew</option>
-            <option value="6101">6101</option>
-            <option value="6102">6102</option>
-            <option value="6103">6103</option>
-            <option value="6105">6105</option>
-            <option value="6106">6106</option>
-            <option value="7102">7102</option>
-          </select>
-        </label>
-        <label>
-          Save
-          <select id="save-kind">
-            <option value="255" selected>none</option>
-            <option value="0">header</option>
-            <option value="1">EEPROM</option>
-            <option value="2">SRAM</option>
-            <option value="3">Flash</option>
-          </select>
-        </label>
-        <label>
-          Save file
-          <input id="save-file" type="file" />
-        </label>
-        <button id="save-down" type="button" disabled>Download save</button>
-      </form>
-      <p id="status">Loading the player…</p>
-      <p>
-        <kbd>Arrows</kbd> pad,
-        <kbd>X</kbd> A,
-        <kbd>C</kbd> B,
-        <kbd>Z</kbd> Z,
-        <kbd>Enter</kbd> Start,
-        <kbd>Q</kbd> L,
-        <kbd>E</kbd> R,
-        <kbd>WASD</kbd> stick.
+      <p class="actions">
+        <a class="button" href={play}>Play in the browser</a>
+        <a class="button plain" href={docs("quickstart")}>Install it</a>
       </p>
-    </main>
-    <script>
-      import { start } from "../scripts/play.ts";
-      start();
-    </script>
-  </body>
-</html>
+    </div>
+    <div class="set">
+      <Image src={sm64} alt="Super Mario 64's title screen, drawn by ultra-z64" loading="eager" />
+      <div class="ports" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    </div>
+  </section>
+
+  <section class="band dark" id="titles">
+    <h2>Titles it runs</h2>
+    <p class="lead">Both pictures are frames that ultra-z64 drew.</p>
+    <div class="shots">
+      <figure>
+        <Image src={sm64Logo} alt="The Super Mario 64 logo" />
+        <figcaption><h3>Super Mario 64</h3><p>Logo, title screen and gameplay demo, checked for 3,600 frames.</p></figcaption>
+      </figure>
+      <figure>
+        <Image src={mk64} alt="Mario Kart 64's title screen" />
+        <figcaption><h3>Mario Kart 64</h3><p>Reaches its title screen.</p></figcaption>
+      </figure>
+    </div>
+    <h3 class="sub">Games with fixes of their own</h3>
+    <dl>
+      {fixes.map((fix) => <div><dt>{fix.name}</dt><dd>{fix.text}</dd></div>)}
+    </dl>
+    <p>
+      Compatibility is still growing. <a href={docs("titles")}>See the status and settings of each title</a>, or
+      <a href={`${repo}/issues`}>report how yours runs</a>.
+    </p>
+  </section>
+
+  <Bench />
+
+  <section class="band features" id="features">
+    <h2>What it emulates</h2>
+    <div class="grid">
+      {features.map((feature) => <div><h3>{feature.title}</h3><p>{feature.text}</p></div>)}
+    </div>
+  </section>
+
+  <section class="band dark start">
+    <div>
+      <Image src={icon} alt="" width={132} />
+      <h2>Run it from source</h2>
+      <p class="lead">You need Zig 0.16 or 0.17, and a cartridge image of your own.</p>
+      <p class="actions"><a class="button" href={docs()}>Read the docs</a></p>
+    </div>
+    <pre tabindex="0"><code>{`git clone https://github.com/dbrrt/ultra-z64
+cd ultra-z64
+
+# Open the window, then choose File > Open ROM
+zig build -Doptimize=ReleaseFast run -- window
+
+# Or start a cartridge directly
+zig build -Doptimize=ReleaseFast run -- run game.z64 --window`}</code></pre>
+  </section>
+</Base>
+
+<style>
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: clamp(28px, 5vw, 72px); align-items: center; padding-top: clamp(20px, 3vw, 44px); background: linear-gradient(var(--sun), #ff8f3a); }
+  .set { padding: clamp(14px, 2.4vw, 28px) clamp(14px, 2.4vw, 28px) 0; border-radius: 34px 34px 52px 52px; background: linear-gradient(#4a4b53, #2d2e34); box-shadow: inset 0 3px 0 #6a6b74, 0 22px 0 -8px rgb(150 62 10 / 45%); }
+  .set img { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 16px; background: #000; image-rendering: pixelated; }
+  .ports { display: flex; justify-content: center; gap: clamp(18px, 4vw, 40px); padding: 18px 0 22px; }
+  .ports i { width: 26px; height: 26px; border: 6px solid; border-radius: 50%; background: #17181b; }
+  .ports i:nth-child(1) { color: #e8403a; } .ports i:nth-child(2) { color: #3f7fe8; }
+  .ports i:nth-child(3) { color: #38ab5b; } .ports i:nth-child(4) { color: #ffc62e; }
+
+  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(18px, 3vw, 36px); margin-top: 32px; }
+  figure { margin: 0; }
+  figure img { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 16px; background: #000; image-rendering: pixelated; }
+  figcaption { margin-top: 14px; }
+  figcaption p, dd { color: #cfcac0; }
+  .sub { margin-top: 44px; color: var(--sun); }
+  dl { margin: 12px 0 28px; }
+  dl div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 4px 28px; padding: 14px 0; border-bottom: 1px solid #4a4b53; }
+  dt { font-weight: 650; } dd { margin: 0; }
+
+  .features { background: #ffe1a1; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 32px 40px; margin-top: 34px; }
+  .grid p { margin-top: 8px; }
+
+  .start { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: clamp(28px, 5vw, 64px); align-items: center; }
+  .start img { display: block; margin-bottom: 22px; border-radius: 23%; }
+
+  @media (max-width: 820px) { .hero, .start { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 560px) { .shots, dl div { grid-template-columns: minmax(0, 1fr); } }
+</style>

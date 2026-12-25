@@ -1,0 +1,46 @@
+---
+title: Performance
+description: How fast ultra-z64 runs, and how to measure it.
+icon: gauge
+---
+
+The first 3,600 frames of Super Mario 64, which is one minute of console time:
+
+| Build | Time | Frames a second | Compared with the console |
+| --- | --- | --- | --- |
+| Linux, `ReleaseFast` | 20.9 s | 172 | 2.9 times |
+| WebAssembly, in Node.js 24 | 48.8 s | 74 | 1.2 times |
+
+Measured on 25 December 2026 on an Intel Core Ultra 7 165H, with no window and no sound output. Each time is the middle of three runs, which were within 3% of each other. Drawing to a page adds work, so a browser has less to spare. The [home page](https://dbrrt.github.io/ultra-z64/#speed) charts every second of the run.
+
+Speed depends on the scene. The logo at the start is much faster than the 3D face after it. In its slowest second, WebAssembly took 16.8 ms a frame, just over the 16.7 ms of full speed.
+
+## Measure your machine
+
+```bash
+zig build -Doptimize=ReleaseFast
+time zig-out/bin/ultra-z64 run game.z64 \
+  --frames 3600 --instructions 4200000000 --out last.ppm
+```
+
+Divide 3,600 by the seconds. A result above 60 is faster than an NTSC console.
+
+To repeat the whole benchmark, with three runs of each build:
+
+```bash
+node bench/run.mjs game.z64
+```
+
+It takes about four minutes and writes `web/src/data/bench.json`, the data of the chart.
+
+<Warning>
+  Always set `--instructions` for a long run without a window. The default stops after two million instructions, which is under three frames.
+</Warning>
+
+## Where the speed comes from
+
+- **Long bursts.** Little outside the processor changes during a scanline, so the interpreter runs to its end in one call.
+- **Optimised play builds.** The command is built with `ReleaseFast` even when you do not ask for it. A Debug interpreter is several times slower.
+- **One thread.** The library starts no threads, so an emulator uses one core.
+
+There is no dynamic recompiler and no GPU renderer.

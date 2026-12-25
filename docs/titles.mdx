@@ -1,0 +1,41 @@
+---
+title: Titles
+description: What is known to run, and the settings each game needs.
+icon: library
+---
+
+Compatibility is still growing. This page lists only what has been seen running or has a fix in the source. A game that is not here may still work.
+
+| Title | Status |
+| --- | --- |
+| Super Mario 64 | Runs. The first 3,600 frames were checked on 25 December 2026: logo, title screen and a gameplay demo |
+| Mario Kart 64 | Reaches its title screen |
+| The Legend of Zelda: Ocarina of Time | Has its own fixes: boot state for its RSP check, and SRAM |
+| Paper Mario | Has its own fixes: TLB-mapped overlays, and Flash |
+| Excitebike 64 | Has its own fixes: boot words it checks for, and 16 Kbit EEPROM |
+
+"Has its own fixes" means the source handles something that game needs. It does not mean the game was played to the end.
+
+## Settings
+
+The desktop command recognises the boot chip, video standard and memory size from the cartridge, so you normally set nothing. The [browser player](/browser) does not guess. Use these for the North American versions:
+
+| Title | Boot chip | Memory | Save type |
+| --- | --- | --- | --- |
+| Super Mario 64 | 6102 | 8 MiB | none |
+| Mario Kart 64 | 6102 | 8 MiB | none |
+| Ocarina of Time | 6105 | 8 MiB | SRAM |
+| Paper Mario | 6103 | 8 MiB | Flash |
+| Excitebike 64 | 6103 | 8 MiB | Not available: the browser offers only 4 Kbit EEPROM |
+
+European versions need **PAL** as the video standard.
+
+## Report a title
+
+Open an [issue](https://github.com/dbrrt/ultra-z64/issues) with:
+
+- the output of `ultra-z64 header game.z64`
+- how far the game gets
+- the last line of the terminal, such as `stopped at 0x80246000`
+
+Do not attach the cartridge image.
