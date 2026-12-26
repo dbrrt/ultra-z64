@@ -43,9 +43,12 @@ Physical `0x08000000` for 131072 bytes. A word store of a command at
 | Word | Effect |
 |------|--------|
 | `0xF0000000` | Read mode. |
-| `0xE1000000` | Status mode. The first word reads `0x11118001`. |
-| `0xA5000000` plus a 16-bit page | Selects the page. Offset is `page * 128`. |
-| `0xB4000000` | Copies the 128-byte page buffer into that page, or copies nothing when the page does not fit. |
+| `0xE1000000`, `0xD2000000` | Status mode. The first word reads `0x11118001`, or the result of the last program or erase. A DMA reads the chip identity `0x11118001`, `0x00C2001D`. |
+| `0xB4000000` | Announces a page program. The page buffer fills next. No save byte changes. |
+| `0xA5000000` plus a 16-bit page | Copies the 128-byte page buffer to `page * 128`, or copies nothing when the page does not fit. Status mode, first word `0x11118004`. |
+| `0x4B000000` plus a 16-bit page | Selects the 16384-byte sector that holds the page. |
+| `0x3C000000` | Selects the whole chip. |
+| `0x78000000` | Fills the selection with `0xFF`. Status mode, first word `0x11118008`. |
 | any other | No save byte changes. |
 
 Every other store in the window writes the page buffer and does not
@@ -61,7 +64,7 @@ The next byte is unchanged. A second attach of the same slice still
 returns `0xA5`.
 
 Flash page 0 is programmed after a byte store of `0xA5` at
-`0x08000000`, with commands `0xA5000000`, `0xB4000000`, and
+`0x08000000`, with commands `0xB4000000`, `0xA5000000`, and
 `0xF0000000`. The first byte then loads as `0xA5`.
 
 Kind `0x04` over a slice of `0x11` changes no byte.

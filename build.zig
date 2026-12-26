@@ -105,7 +105,7 @@ pub fn build(b: *std.Build) void {
     const wasm_mod = b.createModule(.{
         .root_source_file = b.path("src/wasm.zig"),
         .target = wasm_target,
-        .optimize = .ReleaseSmall,
+        .optimize = fast_play,
         .strip = true,
     });
     const wasm = b.addExecutable(.{

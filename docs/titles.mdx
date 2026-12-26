@@ -11,14 +11,14 @@ Compatibility is still growing. This page lists only what has been seen running 
 | Super Mario 64 | Runs. The first 3,600 frames were checked on 25 December 2026: logo, title screen and a gameplay demo |
 | Mario Kart 64 | Reaches its title screen |
 | The Legend of Zelda: Ocarina of Time | Has its own fixes: boot state for its RSP check, and SRAM |
-| Paper Mario | Has its own fixes: TLB-mapped overlays, and Flash |
+| Paper Mario | Has its own fixes: TLB-mapped overlays, Flash, and a read past the end of the cartridge. Creates a save and starts the story |
 | Excitebike 64 | Has its own fixes: boot words it checks for, and 16 Kbit EEPROM |
 
 "Has its own fixes" means the source handles something that game needs. It does not mean the game was played to the end.
 
 ## Settings
 
-The desktop command and the [browser player](/browser) recognise the boot chip, video standard, memory size and save type from the cartridge, so you normally set nothing. Use these when you override a setting. They are for the North American versions:
+The desktop command and the [browser player](/browser) recognise these from the cartridge, so you normally set nothing. For the North American versions they are:
 
 | Title | Boot chip | Memory | Save type |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ The desktop command and the [browser player](/browser) recognise the boot chip, 
 | Mario Kart 64 | 6102 | 8 MiB | none |
 | Ocarina of Time | 6105 | 8 MiB | SRAM |
 | Paper Mario | 6103 | 8 MiB | Flash |
-| Excitebike 64 | 6103 | 8 MiB | EEPROM |
+| Excitebike 64 | 6103 | 8 MiB | 16 Kbit EEPROM |
 
 European versions use **PAL** as the video standard.
 

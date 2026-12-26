@@ -32,8 +32,9 @@ async function wasm() {
   const api = instance.exports;
   const ptr = api.alloc(cartridge.length);
   new Uint8Array(api.memory.buffer, ptr, cartridge.length).set(cartridge);
-  // The browser build does not guess the boot chip. 6102 is the most common one.
-  if (api.open(ptr, cartridge.length, 6102, 8, 0) !== 0) throw new Error("the cartridge did not start");
+  // All ones takes the boot chip, memory and video standard from the cartridge, as the native build does.
+  const auto = 0xffffffff;
+  if (api.open(ptr, cartridge.length, auto, auto, auto) !== 0) throw new Error("the cartridge did not start");
   const times = [];
   let shown = 0;
   let last = performance.now();

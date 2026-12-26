@@ -1,5 +1,5 @@
 //! PI DMA. Length registers hold the count minus one. The copy finishes before the write returns.
-//! Domain timing words store. SRAM and Flash move through the caller's save. ROM stays read-only.
+//! Domain timing words store. SRAM and Flash move through the caller's save. ROM stays read-only, and a read past its end still completes.
 
 const save_mod = @import("../cart/save.zig");
 
@@ -75,17 +75,23 @@ pub const Pi = struct {
         }
         if (to_rdram and cart_addr >= cart_base) {
             const off = cart_addr - cart_base;
-            if (@as(u64, off) + len > cart.len) {
-                self.status |= 4;
-                return;
+            const held: u32 = if (off >= cart.len) 0 else @intCast(@min(len, cart.len - off));
+            if (held != 0) @memcpy(rdram[dram..][0..held], cart[off..][0..held]);
+            // Past the end of the ROM the bus floats: each halfword reads as the low half of its address.
+            // The copy still finishes. Paper Mario reads 0x1FFFC000 after its title screen and waits for the interrupt.
+            var index = held;
+            while (index < len) : (index += 1) {
+                const at = cart_addr +% index;
+                rdram[dram + index] = @truncate(if (at & 1 == 0) at >> 8 else at & 0xFE);
             }
-            @memcpy(rdram[dram..][0..len], cart[off..][0..len]);
             self.arm();
             return;
         }
         if (saveMove(save, cart_addr, len)) |off| {
             const n: usize = len;
-            if (to_rdram) {
+            if (to_rdram and save.kind == .flash and save.mode != .read) {
+                for (rdram[dram..][0..n], 0..) |*byte, index| byte.* = save_mod.flash_id[index & 7];
+            } else if (to_rdram) {
                 @memcpy(rdram[dram..][0..n], save.bytes[off..][0..n]);
             } else if (save.kind == .sram) {
                 @memcpy(save.bytes[off..][0..n], rdram[dram..][0..n]);
@@ -158,6 +164,25 @@ test "a 32-byte cartridge copy matches and a misaligned dram address errors" {
     try stdExpect(pi.write(0x0C, 31, &rdram, &cart, &save));
     try stdEqualInt(before, rdram[0x1004]);
     try stdEqualInt(4, pi.status & 4);
+}
+
+test "a read past the end of the ROM completes with the floating bus" {
+    var cart: [4]u8 = .{ 1, 2, 3, 4 };
+    var rdram: [16]u8 = @splat(0x5E);
+    var pi = Pi{};
+    var save = save_mod.Save{};
+    pi.cart = cart_base;
+    try stdExpect(pi.write(0x0C, 7, &rdram, &cart, &save));
+    try stdEqual(&.{ 1, 2, 3, 4, 0x00, 0x04, 0x00, 0x06 }, rdram[0..8]);
+
+    pi.cart = 0x1FFFC000;
+    try stdExpect(pi.write(0x0C, 7, &rdram, &cart, &save));
+    try stdEqual(&.{ 0xC0, 0x00, 0xC0, 0x02, 0xC0, 0x04, 0xC0, 0x06 }, rdram[0..8]);
+    try stdEqualInt(1, pi.status & 0xF);
+    var left: u32 = Pi.completion;
+    while (left > 1) : (left -= 1) try stdExpect(!pi.retire());
+    try stdExpect(pi.retire());
+    try stdEqualInt(8, pi.status & 0xF);
 }
 
 test "an absent save window DMA finishes with error and interrupt" {

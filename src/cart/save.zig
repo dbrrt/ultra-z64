@@ -10,7 +10,10 @@ pub const flash_len: usize = 131072;
 pub const sram_base: u32 = 0x08000000;
 pub const flash_base: u32 = 0x08000000;
 pub const flash_cmd: u32 = 0x08010000;
+pub const flash_sector: usize = 128 * 128;
 pub const status_word: u32 = 0x11118001;
+/// What a DMA reads outside read mode: the chip type, then a maker whose pages are addressed by byte.
+pub const flash_id = [8]u8{ 0x11, 0x11, 0x80, 0x01, 0x00, 0xC2, 0x00, 0x1D };
 
 pub const Kind = enum { none, eeprom, sram, flash, eeprom16 };
 
@@ -76,12 +79,15 @@ pub const Save = struct {
     kind: Kind = .none,
     bytes: []u8 = &.{},
     mode: Mode = .read,
-    page: u16 = 0,
+    erase: Erase = .none,
+    /// The low byte tells the game that the last program (4) or erase (8) worked.
+    flash_status: u32 = status_word,
     buffer: [128]u8 = @splat(0),
     /// Blank 4K EEPROM used when the caller did not lend one. Reads answer 0xFF until a write.
     scratch: [512]u8 = @splat(0xFF),
 
     pub const Mode = enum { read, status };
+    pub const Erase = union(enum) { none, chip, sector: u16 };
 
     pub fn load(self: *const Save, physical: u32, width: u32) Load {
         return switch (self.kind) {
@@ -159,7 +165,7 @@ pub const Save = struct {
             .offset => |off| {
                 if (self.mode == .status) {
                     if (physical != flash_base) return .{ .value = 0 };
-                    return .{ .value = statusPrefix(width) };
+                    return .{ .value = statusPrefix(self.flash_status, width) };
                 }
                 if (off + width > self.bytes.len) return .unmapped;
                 return .{ .value = readBe(self.bytes[off..][0..width]) };
@@ -208,17 +214,37 @@ pub const Save = struct {
     fn command(self: *Save, value: u32) void {
         switch (value & 0xFF000000) {
             0xF0000000 => self.mode = .read,
-            0xE1000000 => self.mode = .status,
-            0xA5000000 => self.page = @truncate(value),
-            0xB4000000 => self.program(),
+            0xE1000000, 0xD2000000 => self.mode = .status,
+            0x4B000000 => self.erase = .{ .sector = @truncate(value) },
+            0x3C000000 => self.erase = .chip,
+            0x78000000 => self.eraseFlash(),
+            // The page buffer fills next. The page command programs it.
+            0xB4000000 => {},
+            0xA5000000 => self.program(@truncate(value)),
             else => {},
         }
     }
 
-    fn program(self: *Save) void {
-        const at = @as(usize, self.page) * 128;
+    fn program(self: *Save, page: u16) void {
+        self.mode = .status;
+        self.flash_status = status_word & 0xFFFFFF00 | 0x04;
+        const at = @as(usize, page) * 128;
         if (at + 128 > self.bytes.len) return;
         @memcpy(self.bytes[at..][0..128], &self.buffer);
+    }
+
+    fn eraseFlash(self: *Save) void {
+        self.mode = .status;
+        self.flash_status = status_word & 0xFFFFFF00 | 0x08;
+        switch (self.erase) {
+            .none => {},
+            .chip => @memset(self.bytes, 0xFF),
+            .sector => |page| {
+                const at = @as(usize, page) * 128 / flash_sector * flash_sector;
+                if (at + flash_sector <= self.bytes.len) @memset(self.bytes[at..][0..flash_sector], 0xFF);
+            },
+        }
+        self.erase = .none;
     }
 
     fn poke(self: *Save, physical: u32, width: u32, value: u64) void {
@@ -241,8 +267,8 @@ fn spanOf(physical: u32, width: u32, base: u32, len: usize) Span {
     return .{ .offset = physical - base };
 }
 
-fn statusPrefix(width: u32) u64 {
-    const word: u64 = status_word;
+fn statusPrefix(status: u32, width: u32) u64 {
+    const word: u64 = status;
     return switch (width) {
         1 => word >> 24,
         2 => word >> 16,
@@ -363,8 +389,9 @@ test "a Flash page program reads back and a page past the end copies nothing" {
     try std.testing.expectEqual(@as(u8, 0x11), bytes[0]);
     try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0));
     try std.testing.expectEqual(@as(u8, 0x11), bytes[0]);
-    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xA5000000));
     try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xB4000000));
+    try std.testing.expectEqual(@as(u8, 0x11), bytes[0]);
+    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xA5000000));
     try std.testing.expectEqual(@as(u8, 0xA5), bytes[0]);
     try std.testing.expectEqual(@as(u8, 0), bytes[1]);
     try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xF0000000));
@@ -374,13 +401,36 @@ test "a Flash page program reads back and a page past the end copies nothing" {
     }
     try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xE1000000));
     switch (save.load(flash_base, 4)) {
-        .value => |value| try std.testing.expectEqual(@as(u64, status_word), value),
+        .value => |value| try std.testing.expectEqual(@as(u64, 0x11118004), value),
         else => return error.UnexpectedLoad,
     }
     try std.testing.expectEqual(@as(u8, 0xA5), bytes[0]);
 
-    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xA5000400));
     try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xB4000000));
+    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0xA5000400));
     try std.testing.expectEqual(@as(u8, 0x22), bytes[flash_len - 1]);
     try std.testing.expectEqual(@as(u8, 0xA5), bytes[0]);
+}
+
+test "a Flash erase clears one sector, and the whole chip on request" {
+    const bytes = try std.testing.allocator.alloc(u8, flash_len);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes, 0x11);
+    var save = Save{ .kind = .flash, .bytes = bytes };
+    // Execute without a chosen sector erases nothing. Page 0x85 is in the second sector.
+    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0x78000000));
+    try std.testing.expectEqual(@as(u8, 0x11), bytes[0]);
+    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0x4B000085));
+    try std.testing.expectEqual(@as(u8, 0x11), bytes[flash_sector]);
+    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0x78000000));
+    try std.testing.expectEqual(@as(u8, 0x11), bytes[flash_sector - 1]);
+    try std.testing.expectEqual(@as(u8, 0xFF), bytes[flash_sector]);
+    try std.testing.expectEqual(@as(u8, 0xFF), bytes[flash_sector * 2 - 1]);
+    try std.testing.expectEqual(@as(u8, 0x11), bytes[flash_sector * 2]);
+    try std.testing.expectEqual(Load{ .value = 0x11118008 }, save.load(flash_base, 4));
+
+    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0x3C000000));
+    try std.testing.expectEqual(Store.ok, save.store(flash_cmd, 4, 0x78000000));
+    try std.testing.expectEqual(@as(u8, 0xFF), bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0xFF), bytes[flash_len - 1]);
 }

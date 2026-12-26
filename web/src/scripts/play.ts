@@ -17,6 +17,8 @@ type Exports = {
   audio_consume(n: number): void;
   audio_rate(): number;
   save_size(kind: number): number;
+  save_guess(): number;
+  video_standard(): number;
   save_len(): number;
   save_ptr(): number;
   attach_save(kind: number, ptr: number, len: number): number;
@@ -24,6 +26,8 @@ type Exports = {
 
 /** More than one PAL field, so each step ends at a vertical blank. */
 const budget = 1_000_000;
+/** Tells the player to take a setting from the cartridge. */
+const auto = 0xffffffff;
 /** A slow tab drops time after this many fields instead of trying to catch up. */
 const maxFields = 4;
 
@@ -188,6 +192,8 @@ export function start(): void {
     void chosen.arrayBuffer().then(async (body) => {
       if (!api) return;
       void ensureAudio();
+      // Read before the cartridge opens, so that no frame runs without its save.
+      const saveBytes = saveFile.files?.[0] ? new Uint8Array(await saveFile.files[0].arrayBuffer()) : null;
       const bytes = new Uint8Array(body);
       const ptr = api.alloc(bytes.length);
       if (ptr === 0) {
@@ -195,14 +201,14 @@ export function start(): void {
         return;
       }
       new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
-      const code = api.open(ptr, bytes.length, Number(cic.value), Number(memory.value), Number(video.value));
+      const code = api.open(ptr, bytes.length, setting(cic.value), setting(memory.value), setting(video.value));
       api.dealloc(ptr, bytes.length);
       if (code !== 0) {
         say(reason[code] ?? "That cartridge could not be started.");
         return;
       }
-      const saveNote = await attachSave(saveKind.value, saveFile.files?.[0] ?? null);
-      fieldMs = 1000 / (video.value === "1" ? 50 : 60);
+      const saveNote = attachSave(saveKind.value, saveBytes);
+      fieldMs = 1000 / (api.video_standard() === 1 ? 50 : 60);
       begin(0, chosen.name);
       if (saveNote) say(`${label() || chosen.name}. ${saveNote}`);
     });
@@ -273,36 +279,26 @@ function pullAudio(): void {
   audioTime = startAt + buffer.duration;
 }
 
-async function attachSave(kindValue: string, file: File | null): Promise<string> {
+function setting(value: string): number {
+  return value === "auto" ? auto : Number(value);
+}
+
+function attachSave(kindValue: string, file: Uint8Array | null): string {
   if (!api) return "";
-  if (kindValue === "254") {
-    if (!file) return "";
-    const size = api.save_len();
-    if (size === 0) return "";
-    const kind = size === 32768 ? 2 : size === 131072 ? 3 : 1;
-    return writeSave(kind, size, file);
-  }
   if (kindValue === "255") {
+    // Opening the cartridge attached the save it is known to use.
     api.attach_save(255, 0, 0);
     return "";
   }
-  const kind = Number(kindValue);
+  const kind = kindValue === "auto" ? api.save_guess() : Number(kindValue);
+  if (kind === 0) return file ? "No save type is known for this cartridge. Choose one to use the save file." : "";
   const size = api.save_size(kind);
   if (size === 0) return "";
-  return writeSave(kind, size, file);
-}
-
-async function writeSave(kind: number, size: number, file: File | null): Promise<string> {
-  if (!api) return "";
-  const bytes = new Uint8Array(size);
+  // A chip that was never written reads as ones.
+  const bytes = new Uint8Array(size).fill(0xff);
   if (file) {
-    const body = new Uint8Array(await file.arrayBuffer());
-    if (body.length !== size) return `Save file is ${body.length} bytes; this kind needs ${size}.`;
-    bytes.set(body);
-  } else if (api.save_len() === size) {
-    return "";
-  } else {
-    bytes.fill(0xff);
+    if (file.length !== size) return `Save file is ${file.length} bytes; this kind needs ${size}.`;
+    bytes.set(file);
   }
   const ptr = api.alloc(size);
   if (ptr === 0) return "The player ran out of memory.";

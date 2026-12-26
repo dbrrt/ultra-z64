@@ -26,7 +26,7 @@ import { docs } from "../links";
     <label>
       Memory
       <select id="memory">
-        <option value="0" selected>auto</option>
+        <option value="auto" selected>auto</option>
         <option value="4">4 MiB</option>
         <option value="8">8 MiB</option>
       </select>
@@ -34,7 +34,7 @@ import { docs } from "../links";
     <label>
       Video
       <select id="video">
-        <option value="255" selected>auto</option>
+        <option value="auto" selected>auto</option>
         <option value="0">NTSC</option>
         <option value="1">PAL</option>
         <option value="2">MPAL</option>
@@ -43,7 +43,7 @@ import { docs } from "../links";
     <label>
       Boot chip (CIC)
       <select id="cic">
-        <option value="4294967295" selected>auto</option>
+        <option value="auto" selected>auto</option>
         <option value="0">homebrew</option>
         <option value="6101">6101</option>
         <option value="6102">6102</option>
@@ -56,10 +56,10 @@ import { docs } from "../links";
     <label>
       Save type
       <select id="save-kind">
-        <option value="254" selected>auto</option>
+        <option value="auto" selected>auto</option>
         <option value="255">none</option>
-        <option value="0">header</option>
-        <option value="1">EEPROM</option>
+        <option value="1">EEPROM, 4 Kbit</option>
+        <option value="4">EEPROM, 16 Kbit</option>
         <option value="2">SRAM</option>
         <option value="3">Flash</option>
       </select>
@@ -71,7 +71,7 @@ import { docs } from "../links";
     <button class="button plain" id="save-down" type="button" disabled>Download save</button>
   </form>
     <p>
-      Memory, video, boot chip and save type default to auto, so the player reads them from the cartridge. Override a setting before you choose the file. <a href={docs("titles")}>Find the settings for a title</a>.
+      The settings come from the cartridge. To change one, set it before you choose the file. <a href={docs("titles")}>See the settings for a title</a>.
     </p>
     <p class="keys">
       <span><kbd>Arrows</kbd> pad</span>

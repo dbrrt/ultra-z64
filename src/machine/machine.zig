@@ -688,8 +688,8 @@ test "one byte of each save kind reads back and an unknown kind changes nothing"
     try machine.attachSave(3, flash);
     try std.testing.expect(machine.write(.physical, save_mod.flash_base, .byte, 0xA5) == null);
     try std.testing.expectEqual(@as(u8, 0x11), flash[0]);
-    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xA5000000) == null);
     try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xB4000000) == null);
+    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xA5000000) == null);
     try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xF0000000) == null);
     switch (machine.read(.physical, save_mod.flash_base, .byte)) {
         .value => |value| try std.testing.expectEqual(@as(u64, 0xA5), value),
@@ -698,7 +698,7 @@ test "one byte of each save kind reads back and an unknown kind changes nothing"
     try std.testing.expectEqual(@as(u8, 0), flash[1]);
     try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xE1000000) == null);
     switch (machine.read(.physical, save_mod.flash_base, .word)) {
-        .value => |value| try std.testing.expectEqual(@as(u64, save_mod.status_word), value),
+        .value => |value| try std.testing.expectEqual(@as(u64, 0x11118004), value),
         .fault => return error.UnexpectedFault,
     }
     try std.testing.expectEqual(@as(u8, 0xA5), flash[0]);
@@ -833,6 +833,11 @@ test "flash dma reads bytes and a write fills the buffer" {
     try std.testing.expectEqual(@as(u8, 0xA5), machine.save.buffer[0]);
     try std.testing.expectEqual(@as(u8, 0xA5), machine.save.buffer[7]);
     try std.testing.expectEqual(@as(u8, 1), flash[0]);
+
+    // In status mode a DMA reads the chip, not the save.
+    try std.testing.expect(machine.write(.physical, save_mod.flash_cmd, .word, 0xE1000000) == null);
+    try std.testing.expect(machine.write(.physical, 0x0460000C, .word, 7) == null);
+    try std.testing.expectEqualSlices(u8, &save_mod.flash_id, machine.rdram[0..8]);
 }
 
 fn siDma(machine: *Machine, dram: u32, into_pif: bool) !void {
