@@ -1909,25 +1909,94 @@ fn maskedRect(self: *Rdp, op: u6, words: []const u64, rdram: []u8) Error!void {
     const wide = self.color_size == 3;
     const bpp: u32 = if (wide) 4 else 2;
     if (!try fits(self, bounds, bpp, rdram.len)) return error.Refused;
+    const area = RectArea{
+        .bounds = bounds,
+        .s = (Axis.of(tile.sl, tile.sh, tile.mask_s, tile.mirror_s, tile.clamp_s) orelse return),
+        .t = (Axis.of(tile.tl, tile.th, tile.mask_t, tile.mirror_t, tile.clamp_t) orelse return),
+        .s_raw = s_raw << 5,
+        .t_raw = t_raw << 5,
+        // Copy mode counts dsdx in groups of four 16-bit texels, so 0x1000 is one texel.
+        .s_step = if (cycle == 2) dsdx >> 2 else dsdx,
+        .t_step = dtdy,
+        .flip = flip,
+        .wide = wide,
+        .copies = cycle == 2,
+        .drops_clear = rejectsClear(self.modes, 0, has_alpha),
+    };
+    // The formats sprites use pick their decoder once for the rectangle, not once per pixel.
+    switch (@as(u5, tile.format) << 2 | tile.size) {
+        inline 0 << 2 | 2, 2 << 2 | 0, 2 << 2 | 1, 3 << 2 | 0, 3 << 2 | 1, 3 << 2 | 2, 4 << 2 | 0, 4 << 2 | 1 => |kind| {
+            var fixed = tile;
+            fixed.format = kind >> 2;
+            fixed.size = kind & 3;
+            paintRect(self, fixed, &area, rdram);
+        },
+        else => paintRect(self, tile, &area, rdram),
+    }
+}
+
+/// What every pixel of one texture rectangle shares.
+const RectArea = struct {
+    bounds: Bounds,
+    s: Axis,
+    t: Axis,
+    s_raw: i32,
+    t_raw: i32,
+    s_step: i32,
+    t_step: i32,
+    flip: bool,
+    wide: bool,
+    copies: bool,
+    drops_clear: bool,
+};
+
+inline fn paintRect(self: *Rdp, tile: Tile, area: *const RectArea, rdram: []u8) void {
+    const bounds = area.bounds;
+    const x0 = @max(bounds.ulx, edge(self.scissor_ulx, false), 0);
+    const x1 = @min(bounds.lrx, edge(self.scissor_lrx, true));
+    const y1 = @min(bounds.lry, edge(self.scissor_lry, true) - 1);
+    const bpp: u32 = if (area.wide) 4 else 2;
+    const over = blends(self.modes);
+    // Copy mode ignores the combiner and writes the texel. The exact modulate word keeps its own scale in `rectPixel`.
+    const plain_texel = area.copies or !self.combine_set;
+    const exact = self.combine == combine_mod and self.prim_set;
     const mixer = Mixer.of(self);
-    var y = bounds.uly;
-    while (y <= bounds.lry) : (y += 1) {
-        var x = bounds.ulx;
-        while (x <= bounds.lrx) : (x += 1) {
-            if (!inside(self, x, y)) continue;
+    var combiner = Combiner.of(self);
+    combiner.setShade(wideOf(rectShade(self)));
+    // The color depends on the texel alone, and neighbors often share one.
+    var last: ?u32 = null;
+    var color: Color = undefined;
+    var y = @max(bounds.uly, edge(self.scissor_uly, false), 0);
+    while (y <= y1) : (y += 1) {
+        const row_at = @as(u64, self.color_addr) + @as(u64, @intCast(y)) * self.color_width * bpp;
+        var x = x0;
+        while (x <= x1) : (x += 1) {
             if (!nearer(self, x, y, rdram)) continue;
-            const across: i32 = if (flip) y - bounds.uly else x - bounds.ulx;
-            const down: i32 = if (flip) x - bounds.ulx else y - bounds.uly;
-            // Copy mode counts dsdx in groups of four 16-bit texels, so 0x1000 is one texel.
-            const s_pix = if (@as(u2, @truncate(self.modes >> 52)) == 2) dsdx >> 2 else dsdx;
-            const s_coord = shiftTexel(((s_raw << 5) + across * s_pix) >> 10, tile.shift_s);
-            const t_coord = shiftTexel(((t_raw << 5) + down * dtdy) >> 10, tile.shift_t);
-            const texel = gameTexel(self, tile, s_coord, t_coord) orelse continue;
-            // Copy mode ignores the combiner and writes the texel.
-            const rgb = if (cycle == 2) texel else rectPixel(self, &mixer, texel);
-            if (rejectsClear(self.modes, rgb.a, has_alpha)) continue;
-            const at = dest(self, x, y, bpp, rdram.len) orelse continue;
-            writeRgb(self.modes, rgb, rdram, at, wide);
+            const across: i32 = if (area.flip) y - bounds.uly else x - bounds.ulx;
+            const down: i32 = if (area.flip) x - bounds.ulx else y - bounds.uly;
+            const ss = area.s.at(shiftTexel((area.s_raw + across * area.s_step) >> 10, tile.shift_s));
+            const tt = area.t.at(shiftTexel((area.t_raw + down * area.t_step) >> 10, tile.shift_t));
+            const texel = texelAt(self, tile, ss, tt) orelse continue;
+            const key: u32 = @bitCast([4]u8{ texel.r, texel.g, texel.b, texel.a });
+            if (last != key) {
+                last = key;
+                color = wideOf(texel);
+                if (!plain_texel) {
+                    if (exact) {
+                        color = wideOf(rectPixel(self, &mixer, texel));
+                    } else {
+                        combiner.setTexel(color);
+                        combiner.setTexel1(color);
+                        color = combiner.mix();
+                    }
+                }
+            }
+            if (area.drops_clear and color[3] == 0) continue;
+            const at = row_at + @as(u64, @intCast(x)) * bpp;
+            if (at + bpp > rdram.len) break;
+            if (area.wide) {
+                writeRgb(self.modes, narrowOf(color), rdram, @intCast(at), true);
+            } else writeColor(color, over, rdram[@intCast(at)..][0..2]);
         }
     }
 }
