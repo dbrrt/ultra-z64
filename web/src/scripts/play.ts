@@ -314,7 +314,7 @@ async function writeSave(kind: number, size: number, file: File | null): Promise
 }
 
 async function loadPlayer(): Promise<Exports> {
-  const response = await fetch(`${import.meta.env.BASE_URL.replace(/\/?$/, "/")}ultra-z64.wasm`);
+  const response = await fetch(`${import.meta.env.BASE_URL.replace(/\/?$/, "/")}ultra-z64.wasm`, { cache: "no-store" });
   const type = response.headers.get("content-type") ?? "";
   const result = type.includes("wasm")
     ? await WebAssembly.instantiateStreaming(response)
