@@ -39,6 +39,30 @@
 <b>Mario Kart 64</b>
 </td>
 </tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="assets/oot.png" alt="Ocarina of Time" width="400">
+<br>
+<b>Ocarina of Time</b>
+</td>
+<td width="50%" align="center" valign="top">
+<img src="assets/mm.png" alt="Majora's Mask" width="400">
+<br>
+<b>Majora's Mask</b>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="assets/pm.png" alt="Paper Mario" width="400">
+<br>
+<b>Paper Mario</b>
+</td>
+<td width="50%" align="center" valign="top">
+<img src="assets/eb64.png" alt="Excitebike 64" width="400">
+<br>
+<b>Excitebike 64</b>
+</td>
+</tr>
 </table>
 
 </details>

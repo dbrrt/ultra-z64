@@ -97,6 +97,7 @@ export function start(): void {
     }
     const image = new ImageData(width, height);
     image.data.set(pixels);
+    for (let i = 3; i < image.data.length; i += 4) image.data[i] = 255;
     ctx.putImageData(image, 0, 0);
   };
 
@@ -273,15 +274,35 @@ function pullAudio(): void {
 }
 
 async function attachSave(kindValue: string, file: File | null): Promise<string> {
-  if (!api || kindValue === "255") return "";
+  if (!api) return "";
+  if (kindValue === "254") {
+    if (!file) return "";
+    const size = api.save_len();
+    if (size === 0) return "";
+    const kind = size === 32768 ? 2 : size === 131072 ? 3 : 1;
+    return writeSave(kind, size, file);
+  }
+  if (kindValue === "255") {
+    api.attach_save(255, 0, 0);
+    return "";
+  }
   const kind = Number(kindValue);
   const size = api.save_size(kind);
   if (size === 0) return "";
+  return writeSave(kind, size, file);
+}
+
+async function writeSave(kind: number, size: number, file: File | null): Promise<string> {
+  if (!api) return "";
   const bytes = new Uint8Array(size);
   if (file) {
     const body = new Uint8Array(await file.arrayBuffer());
     if (body.length !== size) return `Save file is ${body.length} bytes; this kind needs ${size}.`;
     bytes.set(body);
+  } else if (api.save_len() === size) {
+    return "";
+  } else {
+    bytes.fill(0xff);
   }
   const ptr = api.alloc(size);
   if (ptr === 0) return "The player ran out of memory.";

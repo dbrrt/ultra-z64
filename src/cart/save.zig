@@ -39,14 +39,17 @@ pub fn guess(cart: []const u8) Kind {
     if (cart.len < 0x3F) return .none;
     const code = cart[0x3B..][0..4];
     // Retail carts leave header byte 0x18 unused; map known codes.
-    // Paper Mario — FlashRAM.
+    // Paper Mario and Majora's Mask — FlashRAM.
     if (std.mem.eql(u8, code, "NMQE") or std.mem.eql(u8, code, "NMQP") or std.mem.eql(u8, code, "NMQJ")) return .flash;
+    if (std.mem.eql(u8, code, "NZSE") or std.mem.eql(u8, code, "NZSP") or std.mem.eql(u8, code, "NZSJ")) return .flash;
     // Ocarina of Time — 32 KiB SRAM. Without it, SI still answers EEPROM for kind.none
     // (SM64 home path) and OoT takes the wrong save path then softlocks after the N.
     if (std.mem.eql(u8, code, "NZLE") or std.mem.eql(u8, code, "NZLP") or std.mem.eql(u8, code, "NZLJ") or
         std.mem.eql(u8, code, "CZLE") or std.mem.eql(u8, code, "CZLP") or std.mem.eql(u8, code, "CZLJ")) return .sram;
     // Excitebike 64 — 16 Kbit EEPROM. A 4 Kbit identify leaves the game in the post-logo hang.
     if (std.mem.eql(u8, code, "NMXE") or std.mem.eql(u8, code, "NMXP") or std.mem.eql(u8, code, "NMXJ")) return .eeprom16;
+    // Super Smash Bros. — 32 KiB SRAM.
+    if (std.mem.eql(u8, code, "NALE") or std.mem.eql(u8, code, "NALP") or std.mem.eql(u8, code, "NALJ")) return .sram;
     return .none;
 }
 
@@ -273,10 +276,14 @@ test "guess reads Paper Mario as Flash and OoT as SRAM" {
     var cart: [0x40]u8 = @splat(0);
     @memcpy(cart[0x3B..][0..4], "NMQE");
     try std.testing.expectEqual(Kind.flash, guess(&cart));
+    @memcpy(cart[0x3B..][0..4], "NZSP");
+    try std.testing.expectEqual(Kind.flash, guess(&cart));
     @memcpy(cart[0x3B..][0..4], "NZLP");
     try std.testing.expectEqual(Kind.sram, guess(&cart));
     @memcpy(cart[0x3B..][0..4], "NMXP");
     try std.testing.expectEqual(Kind.eeprom16, guess(&cart));
+    @memcpy(cart[0x3B..][0..4], "NALP");
+    try std.testing.expectEqual(Kind.sram, guess(&cart));
     try std.testing.expectEqual(@as(usize, eeprom16_len), sizeOf(.eeprom16));
     cart[header_at] = 2;
     try std.testing.expectEqual(Kind.sram, guess(&cart));

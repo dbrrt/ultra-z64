@@ -48,12 +48,23 @@ export fn open_demo() i32 {
     return adopt(cart, 0, 4, 0);
 }
 
+/// `identity`, `mib`, and `video` use these when the page asks the cartridge header.
+const auto_identity: u32 = 0xFFFF_FFFF;
+const auto_memory: u32 = 0;
+const auto_video: u32 = 255;
+
 export fn open(ptr: [*]const u8, len: usize, identity: u32, mib: u32, video: u32) i32 {
     const image = cart_mod.restore(allocator, ptr[0..len], max_cart) catch |err| {
         return if (err == error.OutOfMemory) 4 else 2;
     };
     remember(image.bytes);
-    return adopt(image.bytes, identity, mib, video);
+    const guessed = boot_mod.guess(image.bytes);
+    const cic = if (identity == auto_identity) guessed.identity else identity;
+    const ram = if (mib == auto_memory) guessed.memory / (1024 * 1024) else mib;
+    const standard = if (video == auto_video) videoId(guessed.video) else video;
+    const started = adopt(image.bytes, cic, ram, standard);
+    if (started != 0) return started;
+    return attachGuessedSave();
 }
 
 export fn set_pad(buttons: u32, x: i32, y: i32) void {
@@ -163,6 +174,12 @@ export fn save_ptr() [*]u8 {
 
 export fn attach_save(kind: u32, ptr: [*]const u8, len: usize) i32 {
     const live = &(session orelse return -1);
+    if (kind == 255) {
+        live.machine.save = .{};
+        if (live.save.len > 0) allocator.free(live.save);
+        live.save = &.{};
+        return 0;
+    }
     if (kind > 255) return 1;
     const bytes = allocator.alloc(u8, len) catch return 4;
     if (len > 0) @memcpy(bytes, ptr[0..len]);
@@ -303,6 +320,30 @@ fn clampStick(value: i32) i8 {
     return @intCast(value);
 }
 
+fn videoId(video: boot_mod.Video) u32 {
+    return switch (video) {
+        .pal => 1,
+        .mpal => 2,
+        .ntsc => 0,
+    };
+}
+
+fn attachGuessedSave() i32 {
+    const live = &(session orelse return -1);
+    const kind = save_mod.guess(live.cart);
+    if (kind == .none) return 0;
+    const len = save_mod.sizeOf(kind);
+    const bytes = allocator.alloc(u8, len) catch return 4;
+    @memset(bytes, 0xFF);
+    live.machine.attachSave(save_mod.kindByte(kind), bytes) catch {
+        allocator.free(bytes);
+        return 2;
+    };
+    if (live.save.len > 0) allocator.free(live.save);
+    live.save = bytes;
+    return 0;
+}
+
 test "the demo frame is the red and green rectangle" {
     try std.testing.expectEqual(@as(i32, 0), open_demo());
     try std.testing.expectEqual(@as(i32, 1), step(100_000));
@@ -324,6 +365,16 @@ test "a pair-swapped cartridge still presents" {
     try std.testing.expectEqual(@as(i32, 0), open(image.ptr, image.len, 0, 4, 0));
     try std.testing.expectEqual(@as(i32, 1), step(100_000));
     try std.testing.expectEqual(@as(u8, 255), frame_ptr()[0]);
+}
+
+test "auto boot uses the cartridge header" {
+    const image = try run_mod.rectangleImage(allocator);
+    defer allocator.free(image);
+    try std.testing.expectEqual(@as(i32, 0), open(image.ptr, image.len, auto_identity, auto_memory, auto_video));
+    try std.testing.expectEqual(@as(i32, 1), step(100_000));
+    try std.testing.expectEqual(@as(u32, 8), frame_width());
+    try std.testing.expectEqual(@as(u8, 255), frame_ptr()[0]);
+    try std.testing.expectEqual(@as(u32, 0), save_len());
 }
 
 test "audio bytes can be taken back and a save attaches" {

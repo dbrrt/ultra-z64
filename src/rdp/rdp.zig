@@ -40,7 +40,7 @@ const Tile = struct {
     tl: u12 = 0,
     sh: u12 = 0,
     th: u12 = 0,
-    /// Set when Load Block placed this tile. The bytes stay in the order they were loaded.
+    /// Set when Load Block placed this tile. Odd rows are stored with their 32-bit halves exchanged.
     block: bool = false,
 };
 
@@ -2037,7 +2037,7 @@ inline fn texelAt(self: *const Rdp, tile: Tile, ss: i32, tt: i32) ?Rgb {
 fn byteAt(tile: Tile, s: i32, t: i32) ?usize {
     if (s < 0 or t < 0) return null;
     if (t > 0 and tile.line == 0) return null;
-    const at = @as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s));
+    const at = tmemOdd(@as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s)), t);
     if (at + 1 > 4096) return null;
     return @intCast(at);
 }
@@ -2130,10 +2130,18 @@ fn loadBlock(self: *Rdp, word: u64, rdram: []const u8) Error!void {
     frac = 0;
     done = 0;
     var src: usize = @intCast(start);
+    var acc: u32 = 0;
     while (done < nbytes) : (done += 8) {
-        @memcpy(self.tmem[@intCast(ptr)..][0..8], rdram[src..][0..8]);
+        const dest_at: usize = @intCast(ptr);
+        if ((acc >> 11) & 1 == 0) {
+            @memcpy(self.tmem[dest_at..][0..8], rdram[src..][0..8]);
+        } else {
+            @memcpy(self.tmem[dest_at..][0..4], rdram[src + 4 ..][0..4]);
+            @memcpy(self.tmem[dest_at + 4 ..][0..4], rdram[src..][0..4]);
+        }
         src += 8;
         advanceBlock(&ptr, &row, &frac, stride, dxt, 8);
+        acc += dxt;
     }
     self.tiles[@as(u3, @truncate(word >> 24))].block = true;
 }
@@ -2148,10 +2156,15 @@ fn loadBlockSplit(self: *Rdp, tile: Tile, from: usize, count: u32, dxt: u32, rdr
         var ptr = row;
         var frac: u32 = 0;
         var texel: u32 = 0;
+        var acc: u32 = 0;
         while (texel < count) : (texel += 1) {
-            const halves = splitAt(ptr + (texel & 1) * 2) orelse return error.Refused;
+            const raw = ptr + (texel & 1) * 2;
+            const halves = splitAt(tmemOdd(raw, @intCast((acc >> 11) & 1))) orelse return error.Refused;
             if (write) storeSplit(self, halves, rdram[from + texel * 4 ..][0..4]);
-            if (texel & 1 == 1) advanceBlock(&ptr, &row, &frac, stride, dxt, 4);
+            if (texel & 1 == 1) {
+                advanceBlock(&ptr, &row, &frac, stride, dxt, 4);
+                acc += dxt;
+            }
         }
     }
 }
@@ -2219,7 +2232,7 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
         var s = sl;
         while (s <= sh) : (s += 1) {
             const src = imageBytes(self.tex_addr, self.tex_width, s, t, bpp);
-            const dst = tileBytes(tile, s - sl, t - tl, bpp);
+            const dst = tmemOdd(tileBytes(tile, s - sl, t - tl, bpp), t - tl);
             if (src + bpp > rdram.len or dst + bpp > self.tmem.len) return error.Refused;
         }
     }
@@ -2228,7 +2241,7 @@ fn loadTile(self: *Rdp, word: u64, rdram: []const u8) Error!void {
         var s = sl;
         while (s <= sh) : (s += 1) {
             const src: usize = @intCast(imageBytes(self.tex_addr, self.tex_width, s, t, bpp));
-            const dst: usize = @intCast(tileBytes(tile, s - sl, t - tl, bpp));
+            const dst: usize = @intCast(tmemOdd(tileBytes(tile, s - sl, t - tl, bpp), t - tl));
             @memcpy(self.tmem[dst..][0..bpp], rdram[src..][0..bpp]);
         }
     }
@@ -2269,7 +2282,13 @@ fn tileBytes(tile: Tile, s: i32, t: i32, bpp: u32) u64 {
 }
 
 fn tileAt(tile: Tile, s: i32, t: i32) u64 {
-    return @as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s)) * 2;
+    return tmemOdd(@as(u64, tile.address) * 8 + @as(u64, @intCast(t)) * @as(u64, tile.line) * 8 + @as(u64, @intCast(s)) * 2, t);
+}
+
+/// Odd TMEM rows exchange the two 32-bit halves of each 64-bit word so a 2×2 sample hits four banks.
+fn tmemOdd(at: u64, t: i32) u64 {
+    if (t & 1 != 0) return at ^ 4;
+    return at;
 }
 
 const Halves = struct { rg: usize, ba: usize };
@@ -3765,7 +3784,8 @@ test "a multi-row color-index tile loads as eight-bit then samples as four-bit" 
     try expectPixel(pixels[0], 255, 0, 0, 0);
     try expectPixel(pixels[1], 0, 255, 0, 0);
     try std.testing.expectEqual(@as(u8, 0x01), m.rdp.tmem[0]);
-    try std.testing.expectEqual(@as(u8, 0x89), m.rdp.tmem[8]);
+    // The second CI4 row is odd, so its 32-bit halves sit swapped in TMEM.
+    try std.testing.expectEqual(@as(u8, 0x89), m.rdp.tmem[12]);
 }
 
 test "a half-alpha texel blends with the pixel behind it" {
@@ -4564,5 +4584,7 @@ test "a block load with a line step skips to the next line" {
     });
     try std.testing.expectEqualSlices(u8, m.rdram[0x800..0x808], m.rdp.tmem[0..8]);
     try std.testing.expectEqual(@as(u8, 0x5E), m.rdp.tmem[8]);
-    try std.testing.expectEqualSlices(u8, m.rdram[0x808..0x810], m.rdp.tmem[16..24]);
+    // dxt 0x800 steps one line per word, so the second word is an odd row and lands swapped.
+    try std.testing.expectEqualSlices(u8, m.rdram[0x80C..0x810], m.rdp.tmem[16..20]);
+    try std.testing.expectEqualSlices(u8, m.rdram[0x808..0x80C], m.rdp.tmem[20..24]);
 }
