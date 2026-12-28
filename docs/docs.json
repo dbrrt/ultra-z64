@@ -1,5 +1,5 @@
 {
-  "$schema": "https://mintlify.com/docs.json",
+  "$schema": "https://dbrrt.github.io/openmint/docs.json",
   "name": "ultra-z64",
   "description": "A Nintendo 64 emulator in pure Zig.",
   "theme": "mint",
