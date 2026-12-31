@@ -14,6 +14,9 @@ pub const Look = union(enum) {
 
 pub const Tlb = struct {
     entries: [32]Slot = @splat(.{}),
+    /// Recent successful walks. A write clears them so a rewritten page is seen at once.
+    cache: [4]Slot = @splat(.{}),
+    cache_next: u2 = 0,
 
     const Slot = struct {
         present: bool = false,
@@ -54,13 +57,14 @@ pub const Tlb = struct {
             .entry_lo1 = lo1,
             .global = lo0 & 1 != 0 and lo1 & 1 != 0,
         };
+        self.cache = @splat(.{});
         return true;
     }
 
     pub fn probe(self: *const Tlb, cop0: *const Cop0) union(enum) { hit: u5, miss, conflict } {
         const asid: u8 = @truncate(cop0.entry_hi);
         var found: ?u5 = null;
-        for (self.entries, 0..) |slot, index| {
+        for (&self.entries, 0..) |*slot, index| {
             if (!matches(slot, cop0.entry_hi, asid)) continue;
             if (found != null) return .conflict;
             found = @intCast(index);
@@ -68,7 +72,7 @@ pub const Tlb = struct {
         return if (found) |index| .{ .hit = index } else .miss;
     }
 
-    pub fn lookup(self: *const Tlb, cop0: *const Cop0, addr: u64, store: bool) Look {
+    pub fn lookup(self: *Tlb, cop0: *const Cop0, addr: u64, store: bool) Look {
         const status = cop0.status;
         const flat = fold32(addr);
         if (isDirect(flat)) {
@@ -91,28 +95,41 @@ pub const Tlb = struct {
         return self.walk(cop0, addr, store);
     }
 
-    fn walk(self: *const Tlb, cop0: *const Cop0, addr: u64, store: bool) Look {
+    fn walk(self: *Tlb, cop0: *const Cop0, addr: u64, store: bool) Look {
         const asid: u8 = @truncate(cop0.entry_hi);
-        var found: ?Slot = null;
-        for (self.entries) |slot| {
+        for (&self.cache) |*slot| {
+            if (!matches(slot, addr, asid)) continue;
+            return translate(slot, addr, store);
+        }
+        var found: ?*const Slot = null;
+        for (&self.entries) |*slot| {
             if (!matches(slot, addr, asid)) continue;
             if (found != null) return .conflict;
             found = slot;
         }
         const slot = found orelse return .miss;
-        const field: u12 = @truncate(slot.page_mask >> 13);
-        const page_size = (@as(u64, field) + 1) << 12;
-        const odd = addr & page_size != 0;
-        const lo = if (odd) slot.entry_lo1 else slot.entry_lo0;
-        if (lo & 2 == 0) return .invalid;
-        if (store and lo & 4 == 0) return .modification;
-        const pfn = (lo >> 6) & 0xFFFFF;
-        const offset = addr & (page_size - 1);
-        const phys = ((pfn << 12) & ~(page_size - 1)) | offset;
-        if (phys > 0xFFFFFFFF) return .conflict;
-        return .{ .physical = @intCast(phys) };
+        const seen = translate(slot, addr, store);
+        if (seen == .physical) {
+            self.cache[self.cache_next] = slot.*;
+            self.cache_next +%= 1;
+        }
+        return seen;
     }
 };
+
+fn translate(slot: *const Tlb.Slot, addr: u64, store: bool) Look {
+    const field: u12 = @truncate(slot.page_mask >> 13);
+    const page_size = (@as(u64, field) + 1) << 12;
+    const odd = addr & page_size != 0;
+    const lo = if (odd) slot.entry_lo1 else slot.entry_lo0;
+    if (lo & 2 == 0) return .invalid;
+    if (store and lo & 4 == 0) return .modification;
+    const pfn = (lo >> 6) & 0xFFFFF;
+    const offset = addr & (page_size - 1);
+    const phys = ((pfn << 12) & ~(page_size - 1)) | offset;
+    if (phys > 0xFFFFFFFF) return .conflict;
+    return .{ .physical = @intCast(phys) };
+}
 
 fn fold32(addr: u64) u64 {
     const hi = addr >> 32;
@@ -155,7 +172,7 @@ fn legalMask(page_mask: u64) bool {
     };
 }
 
-fn matches(slot: Tlb.Slot, addr: u64, asid: u8) bool {
+fn matches(slot: *const Tlb.Slot, addr: u64, asid: u8) bool {
     if (!slot.present) return false;
     // 32-bit kernel addresses are stored sign-extended. Compare the folded
     // VPN so a kseg3 overlay such as 0xE0000000 still hits its TLB entry.

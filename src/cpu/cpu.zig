@@ -126,7 +126,7 @@ pub const Cpu = struct {
     }
 
     /// True in front of a branch to itself over a no-op, with no interrupt to take and more than one instruction before a timer.
-    fn idling(self: *const Cpu, m: *Machine) bool {
+    fn idling(self: *Cpu, m: *Machine) bool {
         if (self.delay != null or self.cop0.interruptReady() or !tlb_mod.inKernel(self.cop0.status)) return false;
         const branch = self.ramWord(m, self.pc) orelse return false;
         // beq r0, r0, -1
@@ -1073,7 +1073,7 @@ pub const Cpu = struct {
 
     /// The bytes of an aligned address whose translation lands in RDRAM.
     /// Null for a device, a miss, a fault, or a misaligned address. The caller then uses `step`.
-    inline fn ramBytes(self: *const Cpu, m: *Machine, addr: u64, comptime len: u32, store: bool) ?*[len]u8 {
+    inline fn ramBytes(self: *Cpu, m: *Machine, addr: u64, comptime len: u32, store: bool) ?*[len]u8 {
         if (addr & (len - 1) != 0) return null;
         const phys = switch (self.tlb.lookup(&self.cop0, addr, store)) {
             .physical => |value| value,
@@ -1083,13 +1083,13 @@ pub const Cpu = struct {
         return m.rdram[phys..][0..len];
     }
 
-    inline fn ramWord(self: *const Cpu, m: *Machine, addr: u64) ?u32 {
+    inline fn ramWord(self: *Cpu, m: *Machine, addr: u64) ?u32 {
         return std.mem.readInt(u32, self.ramBytes(m, addr, 4, false) orelse return null, .big);
     }
 
     /// `slt f, s, l` / `bnel f, r0, -2` / `addiu s, s, 1` counts s up to l and touches nothing else. An idle thread that measures load sits in it for half a frame.
     /// At the taken branch, step over the turns that leave the branch still taken. Returns the instructions those turns retire.
-    fn countUp(self: *const Cpu, m: *Machine, r: *[32]u64, pc: u64, word: u32, room: u32) u32 {
+    fn countUp(self: *Cpu, m: *Machine, r: *[32]u64, pc: u64, word: u32, room: u32) u32 {
         if (imm(word) != 0xFFFE or rt(word) != 0) return 0;
         const flag = rs(word);
         const test_word = self.ramWord(m, pc -% 4) orelse return 0;
@@ -2844,6 +2844,29 @@ test "a mapped page uses the same quiet burst as kseg0" {
     _ = clean.cpu.burst(&clean, 1);
     try std.testing.expectEqual(@as(u8, 0x5A), clean.rdram[0x2000]);
     try std.testing.expectEqual(@as(u5, 1), clean.cpu.cop0.excCode());
+}
+
+test "a rewritten mapped page is fetched from the new physical address" {
+    var m = try fresh();
+    defer m.deinit();
+    try mapRam(&m, 0x70000000, 0x1000);
+    std.mem.writeInt(u32, m.rdram[0x1000..][0..4], encI(9, 0, 2, 1), .big); // addiu r2, r0, 1
+    std.mem.writeInt(u32, m.rdram[0x1004..][0..4], 0, .big);
+    m.cpu.pc = 0x70000000;
+    m.cpu.cop0.status = 0;
+    m.cpu.run(&m, 1);
+    try std.testing.expectEqual(@as(u64, 1), m.cpu.r[2]);
+
+    m.cpu.cop0.page_mask = 0;
+    m.cpu.cop0.entry_hi = 0x70000000;
+    m.cpu.cop0.entry_lo0 = ((@as(u32, 0x2000) >> 12) << 6) | 7;
+    m.cpu.cop0.entry_lo1 = 1;
+    try std.testing.expect(m.cpu.tlb.write(&m.cpu.cop0, 0));
+    std.mem.writeInt(u32, m.rdram[0x2000..][0..4], encI(9, 0, 2, 2), .big); // addiu r2, r0, 2
+    std.mem.writeInt(u32, m.rdram[0x2004..][0..4], 0, .big);
+    m.cpu.pc = 0x70000000;
+    m.cpu.run(&m, 1);
+    try std.testing.expectEqual(@as(u64, 2), m.cpu.r[2]);
 }
 
 test "many retires at once leave the same Count and Random" {
