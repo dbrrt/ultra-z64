@@ -106,11 +106,23 @@ pub const Vi = struct {
         return .{ .width = self.width, .height = height };
     }
 
+    /// An empty horizontal range shows black. Games blank the screen this way while they load, and reuse the framebuffer as working memory meanwhile.
+    /// A short fixture field leaves the range at 0 and still shows its pixels.
+    fn blanked(self: *const Vi) bool {
+        const start = (self.hrange >> 16) & 0x3FF;
+        const end = self.hrange & 0x3FF;
+        return self.vsync >= full_field and end <= start;
+    }
+
     pub fn present(self: *const Vi, rdram: []const u8, out: []Rgba) PresentError!u32 {
         if (self.control & 3 == 0) return 0;
         const geo = try self.geometry();
         const count = geo.width * geo.height;
         if (out.len < count) return error.PastMemory;
+        if (self.blanked()) {
+            @memset(out[0..count], .{ .r = 0, .g = 0, .b = 0, .a = 255 });
+            return count;
+        }
         const bpp: u32 = if (self.control & 3 == 3) 4 else 2;
         const last_y = sourceLine(self.vscale, geo.height - 1);
         const bytes = (@as(u64, last_y) * geo.width + geo.width) * bpp;
@@ -200,6 +212,18 @@ test "a vertical scale below one repeats framebuffer lines" {
     try testing.expectEqual(@as(u8, 255), out[2 * 2].g);
     try testing.expectEqual(@as(u8, 255), out[3 * 2].g);
     try testing.expectEqual(@as(u8, 0), out[2 * 2].r);
+}
+
+test "an empty horizontal range on a full field shows black" {
+    const testing = @import("std").testing;
+    const rdram: [32]u8 = @splat(0xFF);
+    var vi = Vi{ .control = 2, .width = 2, .vsync = 525, .hrange = 0x006C02EC, .vrange = 8, .vscale = 0x400 };
+    var out: [8]Rgba = undefined;
+    try testing.expectEqual(@as(u32, 8), try vi.present(&rdram, &out));
+    try testing.expectEqual(@as(u8, 255), out[0].r);
+    vi.hrange = 0;
+    try testing.expectEqual(@as(u32, 8), try vi.present(&rdram, &out));
+    for (out) |pixel| try testing.expectEqual(Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }, pixel);
 }
 
 test "a red 16-bit pixel expands by repeating its top bits" {

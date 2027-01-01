@@ -10,7 +10,7 @@
 | `0x0C` | Interrupt line. |
 | `0x10` | Current line. A write clears the video interrupt bit and leaves the line unchanged. |
 | `0x18` | Vertical sync. Stored. Wave 010 wraps the line here. |
-| `0x24` | Horizontal range. Stored. |
+| `0x24` | Horizontal range. Start bits 25:16, end bits 9:0. On a full field, an end at or before the start presents black. |
 | `0x28` | Vertical range. Start bits 25:16, end bits 9:0. |
 | `0x30` | Horizontal scale. |
 | `0x34` | Vertical scale. |
