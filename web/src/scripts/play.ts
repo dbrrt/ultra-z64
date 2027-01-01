@@ -2,7 +2,6 @@ type Exports = {
   memory: WebAssembly.Memory;
   alloc(len: number): number;
   dealloc(ptr: number, len: number): void;
-  open_demo(): number;
   open(ptr: number, len: number, identity: number, mib: number, video: number): number;
   set_pad(buttons: number, x: number, y: number): void;
   step(budget: number): number;
@@ -72,7 +71,8 @@ const held = new Set<string>();
 export function start(): void {
   const canvas = document.querySelector<HTMLCanvasElement>("#screen");
   const status = document.querySelector<HTMLElement>("#status");
-  const demo = document.querySelector<HTMLButtonElement>("#demo");
+  const player = document.querySelector<HTMLElement>("#player");
+  const full = document.querySelector<HTMLButtonElement>("#full");
   const file = document.querySelector<HTMLInputElement>("#rom");
   const memory = document.querySelector<HTMLSelectElement>("#memory");
   const cic = document.querySelector<HTMLSelectElement>("#cic");
@@ -80,7 +80,7 @@ export function start(): void {
   const saveKind = document.querySelector<HTMLSelectElement>("#save-kind");
   const saveFile = document.querySelector<HTMLInputElement>("#save-file");
   const saveDown = document.querySelector<HTMLButtonElement>("#save-down");
-  if (!canvas || !status || !demo || !file || !memory || !cic || !video || !saveKind || !saveFile || !saveDown) return;
+  if (!canvas || !status || !player || !full || !file || !memory || !cic || !video || !saveKind || !saveFile || !saveDown) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
@@ -136,19 +136,23 @@ export function start(): void {
       notedStop = true;
       say(`${label()} stopped.`);
     }
-    saveDown.disabled = api.save_len() === 0;
+    saveDown.hidden = api.save_len() === 0;
     requestAnimationFrame((next) => loop(mine, next, now, owed));
   };
 
   const play = () => {
     const mine = ++generation;
+    player.classList.add("playing");
+    player.scrollIntoView({ block: "start" });
     // The keys belong to the game now. A focused button would take Enter, which is Start.
     canvas.focus({ preventScroll: true });
     requestAnimationFrame((now) => loop(mine, now, now, 0));
   };
 
   window.addEventListener("keydown", (event) => {
-    if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
+    // Until a game runs, and while a control has the focus, the keys belong to the page.
+    if (generation === 0 || (event.target !== canvas && event.target !== document.body)) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === " ") {
       event.preventDefault();
     }
@@ -159,26 +163,20 @@ export function start(): void {
   });
   window.addEventListener("blur", () => held.clear());
 
-  const begin = (code: number, name: string) => {
-    if (!api) return;
-    if (code !== 0) {
-      say(reason[code] ?? "That cartridge could not be started.");
-      return;
-    }
+  const begin = (name: string) => {
     notedStop = false;
     audioTime = 0;
     say(label() || name);
     play();
   };
 
-  demo.addEventListener("click", () => {
-    if (!api) return;
-    void ensureAudio();
-    fieldMs = 1000 / 60;
-    const code = api.open_demo();
-    begin(code, "Demo");
-    // The demo cartridge has no readable title.
-    if (code === 0) say("Demo rectangle.");
+  for (const opener of document.querySelectorAll<HTMLButtonElement>("[data-open]")) {
+    opener.addEventListener("click", () => file.click());
+  }
+
+  full.addEventListener("click", () => {
+    void canvas.requestFullscreen();
+    canvas.focus();
   });
 
   // Choosing the same file again starts it again, with the settings of now.
@@ -187,32 +185,54 @@ export function start(): void {
   });
 
   file.addEventListener("change", () => {
-    const chosen = file.files?.[0];
-    if (!chosen || !api) return;
-    void chosen.arrayBuffer().then(async (body) => {
-      if (!api) return;
-      void ensureAudio();
-      // Read before the cartridge opens, so that no frame runs without its save.
-      const saveBytes = saveFile.files?.[0] ? new Uint8Array(await saveFile.files[0].arrayBuffer()) : null;
-      const bytes = new Uint8Array(body);
-      const ptr = api.alloc(bytes.length);
-      if (ptr === 0) {
-        say("The player ran out of memory.");
-        return;
-      }
-      new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
-      const code = api.open(ptr, bytes.length, setting(cic.value), setting(memory.value), setting(video.value));
-      api.dealloc(ptr, bytes.length);
-      if (code !== 0) {
-        say(reason[code] ?? "That cartridge could not be started.");
-        return;
-      }
-      const saveNote = attachSave(saveKind.value, saveBytes);
-      fieldMs = 1000 / (api.video_standard() === 1 ? 50 : 60);
-      begin(0, chosen.name);
-      if (saveNote) say(`${label() || chosen.name}. ${saveNote}`);
-    });
+    if (file.files?.[0]) void open(file.files[0]);
   });
+
+  // A file dropped anywhere on the page starts, so a near miss does not leave the page.
+  window.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    player.classList.add("over");
+  });
+  window.addEventListener("dragleave", (event) => {
+    if (!event.relatedTarget) player.classList.remove("over");
+  });
+  window.addEventListener("drop", (event) => {
+    event.preventDefault();
+    player.classList.remove("over");
+    const dropped = event.dataTransfer?.files[0];
+    if (dropped) void open(dropped);
+  });
+
+  const open = async (chosen: File) => {
+    // Started here, while the browser still counts the click or drop as the user's.
+    ensureAudio();
+    say(`Starting ${chosen.name}…`);
+    try {
+      api ??= await loadPlayer();
+    } catch {
+      say("The player did not load. Check the connection and try again.");
+      return;
+    }
+    // Read before the cartridge opens, so that no frame runs without its save.
+    const saveBytes = saveFile.files?.[0] ? new Uint8Array(await saveFile.files[0].arrayBuffer()) : null;
+    const bytes = new Uint8Array(await chosen.arrayBuffer());
+    const ptr = api.alloc(bytes.length);
+    if (ptr === 0) {
+      say("The player ran out of memory.");
+      return;
+    }
+    new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
+    const code = api.open(ptr, bytes.length, setting(cic.value), setting(memory.value), setting(video.value));
+    api.dealloc(ptr, bytes.length);
+    if (code !== 0) {
+      say(reason[code] ?? "That cartridge could not be started.");
+      return;
+    }
+    const saveNote = attachSave(saveKind.value, saveBytes);
+    fieldMs = 1000 / (api.video_standard() === 1 ? 50 : 60);
+    begin(chosen.name);
+    if (saveNote) say(`${label() || chosen.name}. ${saveNote}`);
+  };
 
   saveDown.addEventListener("click", () => {
     if (!api || api.save_len() === 0) return;
@@ -225,15 +245,6 @@ export function start(): void {
     link.download = `${(label() || "ultra-z64").replaceAll(" ", "-")}.sav`;
     link.click();
     URL.revokeObjectURL(url);
-  });
-
-  void loadPlayer().then((exports) => {
-    api = exports;
-    demo.disabled = false;
-    file.disabled = false;
-    say("Ready.");
-  }).catch(() => {
-    say("The player module did not load.");
   });
 }
 

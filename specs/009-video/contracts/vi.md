@@ -4,13 +4,13 @@
 
 | Offset | Name |
 |--------|------|
-| `0x00` | Control. Bits 1:0 are the pixel size: 0 blank, 2 sixteen-bit, 3 thirty-two-bit. |
+| `0x00` | Control. Bits 1:0 are the pixel size: 0 blank, 2 sixteen-bit, 3 thirty-two-bit. Bit 4 is the divot filter. Bits 9:8 at 0 or 1 turn the edge filter on. |
 | `0x04` | Origin, physical, bits 23:0. |
 | `0x08` | Width in pixels. |
 | `0x0C` | Interrupt line. |
 | `0x10` | Current line. A write clears the video interrupt bit and leaves the line unchanged. |
 | `0x18` | Vertical sync. Stored. Wave 010 wraps the line here. |
-| `0x24` | Horizontal range. Stored. |
+| `0x24` | Horizontal range. Start bits 25:16, end bits 9:0. On a full field, an end at or before the start presents black. |
 | `0x28` | Vertical range. Start bits 25:16, end bits 9:0. |
 | `0x30` | Horizontal scale. |
 | `0x34` | Vertical scale. |
@@ -26,6 +26,12 @@ Otherwise present errors. A frame that would read past RDRAM errors.
 16-bit, big-endian: bits 15:11 red, 10:6 green, 5:1 blue, 0 alpha.
 Each 5-bit field `abcde` expands to `abcdeabc`. Alpha expands to 0 or
 255.
+
+The display processor also keeps the coverage of each 16-bit pixel, in
+eighths. With the edge filter on, a pixel covered by less than 8 mixes
+with the whole pixels around it. With the divot filter on, a pixel next
+to such an edge then takes the middle value of itself and its left and
+right neighbors. A frame with no partial coverage is unchanged.
 
 32-bit, big-endian byte order: red, green, blue, alpha, copied through.
 

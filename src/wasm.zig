@@ -298,7 +298,7 @@ fn capture(live: *Session) bool {
             return false;
         };
     }
-    _ = live.machine.vi.present(live.machine.rdram, live.rgba) catch return false;
+    _ = live.machine.vi.presentSmooth(live.machine.rdram, live.machine.rdp.coverage, live.rgba) catch return false;
     live.width = geo.width;
     live.height = geo.height;
     return true;

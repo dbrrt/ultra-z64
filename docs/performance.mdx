@@ -11,7 +11,7 @@ The first 3,600 frames of Super Mario 64, which is one minute of console time:
 | Linux, `ReleaseFast` | 20.9 s | 172 | 2.9 times |
 | WebAssembly, in Node.js 24 | 48.8 s | 74 | 1.2 times |
 
-Measured on 25 December 2026 on an Intel Core Ultra 7 165H, with no window and no sound output. Each time is the middle of three runs, which were within 3% of each other. Drawing to a page adds work, so a browser has less to spare. The [home page](https://dbrrt.github.io/ultra-z64/#speed) charts every second of the run.
+Measured on 25 December 2026 on an Intel Core Ultra 7 165H, with no window and no sound output. Each time is the middle of three runs, which were within 3% of each other. Drawing to a page adds work, so a browser has less to spare.
 
 Speed depends on the scene. The logo at the start is much faster than the 3D face after it. In its slowest second, WebAssembly took 16.8 ms a frame, just over the 16.7 ms of full speed.
 
@@ -31,7 +31,7 @@ To repeat the whole benchmark, with three runs of each build:
 node bench/run.mjs game.z64
 ```
 
-It takes about four minutes and writes `web/src/data/bench.json`, the data of the chart.
+It takes about four minutes and writes `web/src/data/bench.json`, which has the time of every second and feeds the [home page](https://dbrrt.github.io/ultra-z64/#speed).
 
 <Warning>
   Always set `--instructions` for a long run without a window. The default stops after two million instructions, which is under three frames.
