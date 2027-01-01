@@ -2,7 +2,7 @@
 import "@fontsource-variable/fredoka";
 import "@fontsource-variable/figtree";
 import "../styles/site.css";
-import { docs, home, play, repo } from "../links";
+import { docs, home, repo } from "../links";
 
 interface Props {
   title: string;
@@ -28,25 +28,16 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site);
     <header class="band bar">
       <a class="brand" href={home}><img src={`${home}icon.png`} alt="" width="40" height="40" />ultra-z64</a>
       <nav aria-label="Main">
-        <a href={`${home}#titles`}>Titles</a>
-        <a href={`${home}#speed`}>Speed</a>
-        <a href={`${home}#features`}>Features</a>
         <a href={docs()}>Docs</a>
         <a href={repo}>GitHub</a>
       </nav>
     </header>
     <main><slot /></main>
     <footer class="band">
-      <nav aria-label="Footer">
-        <a href={play}>Browser player</a>
-        <a href={docs("quickstart")}>Quickstart</a>
-        <a href={docs("titles")}>Titles</a>
-        <a href={docs("library")}>Zig library</a>
-        <a href={`${repo}/blob/main/LICENSE`}>GPL-2.0 license</a>
-      </nav>
       <p>
         ultra-z64 is an independent project, not affiliated with Nintendo. It contains no games and no Nintendo boot
         code. Game names and pictures belong to their owners.
+        <a href={`${repo}/blob/main/LICENSE`}>GPL-2.0 license</a>.
       </p>
     </footer>
   </body>

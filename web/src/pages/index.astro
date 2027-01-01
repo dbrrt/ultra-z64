@@ -1,131 +1,120 @@
 ---
 import { Image } from "astro:assets";
-import Bench from "../components/Bench.astro";
+import Player from "../components/Player.astro";
 import bench from "../data/bench.json";
 import Base from "../layouts/Base.astro";
-import icon from "../../../assets/icon.png";
+import eb64 from "../../../assets/eb64.png";
 import mk64 from "../../../assets/mk64.png";
-import sm64Logo from "../assets/sm64-logo.png";
-import sm64 from "../assets/sm64-title.png";
-import { docs, play, repo } from "../links";
+import mm from "../../../assets/mm.png";
+import oot from "../../../assets/oot.png";
+import pm from "../../../assets/pm.png";
+import { docs, repo } from "../links";
 
 const ratio = (bench.native.fps / 60).toFixed(1);
 
-const fixes = [
-  { name: "The Legend of Zelda: Ocarina of Time", text: "Boot state for its RSP check, and its 32 KiB SRAM." },
-  { name: "Paper Mario", text: "TLB-mapped overlays, and its Flash save." },
-  { name: "Excitebike 64", text: "Boot words it checks for, and its 16 Kbit EEPROM." },
+const games = [
+  { name: "Mario Kart 64", image: mk64 },
+  { name: "Ocarina of Time", image: oot },
+  { name: "Majora's Mask", image: mm },
+  { name: "Paper Mario", image: pm },
+  { name: "Excitebike 64", image: eb64 },
 ];
 
-const features = [
-  { title: "The whole processor", text: "VR4300 integer and floating-point instructions, exceptions, timers and the 32-entry TLB." },
-  { title: "Graphics run, not guessed", text: "The game's own microcode runs on an emulated RSP, and a software RDP draws the pixels." },
-  { title: "Sound and saves", text: "Stereo audio, EEPROM, SRAM, Flash, and a Controller Pak in memory." },
-  { title: "Opens what you have", text: "Reads .z64, .n64 and .v64 byte orders. The command and the browser player pick the boot chip, video standard and memory size." },
-  { title: "Same input, same frame", text: "The library reads no clock and starts no thread, so a run can be repeated exactly." },
-  { title: "A library first", text: "A Zig module with no dependencies. The desktop window and browser player are built on it." },
+const bars = [
+  { name: "Linux", fps: bench.native.fps, color: "var(--red)" },
+  { name: "WebAssembly", fps: bench.wasm.fps, color: "var(--blue)" },
+  { name: "Nintendo 64", fps: 60, color: "#8b8783" },
 ];
+const top = Math.max(...bars.map((bar) => bar.fps));
+
+const day = new Date(`${bench.date}T00:00:00Z`).toLocaleDateString("en-GB", {
+  day: "numeric", month: "long", year: "numeric", timeZone: "UTC",
+});
 ---
 
 <Base
   title="ultra-z64: a Nintendo 64 emulator in pure Zig"
-  description={`A Nintendo 64 emulator in pure Zig for Linux, macOS and the browser. It runs Super Mario 64 at ${ratio} times the console's frame rate.`}
+  description="A Nintendo 64 emulator in pure Zig. Open a cartridge file and play it in the browser, or run it on Linux and macOS."
 >
-  <section class="band hero">
-    <div>
-      <h1>A Nintendo 64 emulator in pure Zig</h1>
-      <p class="lead">
-        Play on Linux, macOS or in the browser. Super Mario 64 runs at {bench.native.fps} frames a second on a laptop,
-        {ratio} times the console's rate, with no JIT and no GPU.
-      </p>
-      <p class="actions">
-        <a class="button" href={play}>Play in the browser</a>
-        <a class="button plain" href={docs("quickstart")}>Install it</a>
-      </p>
-    </div>
-    <div class="set">
-      <Image src={sm64} alt="Super Mario 64's title screen, drawn by ultra-z64" loading="eager" />
-      <div class="ports" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-    </div>
-  </section>
+  <Player>
+    <h1>A Nintendo 64 emulator in pure Zig</h1>
+    <p class="lead">Open a cartridge file and play it right here, or run it on Linux and macOS.</p>
+    <p class="actions">
+      <button class="button" type="button" data-open>Open a cartridge</button>
+      <a class="button plain" href="#install">Install it</a>
+    </p>
+    <p class="hint">Bring your own .z64, .n64 or .v64 file and a keyboard. The file stays on your machine.</p>
+  </Player>
 
-  <section class="band dark" id="titles">
-    <h2>Titles it runs</h2>
-    <p class="lead">Both pictures are frames that ultra-z64 drew.</p>
-    <div class="shots">
-      <figure>
-        <Image src={sm64Logo} alt="The Super Mario 64 logo" />
-        <figcaption><h3>Super Mario 64</h3><p>Logo, title screen and gameplay demo, checked for 3,600 frames.</p></figcaption>
-      </figure>
-      <figure>
-        <Image src={mk64} alt="Mario Kart 64's title screen" />
-        <figcaption><h3>Mario Kart 64</h3><p>Reaches its title screen.</p></figcaption>
-      </figure>
-    </div>
-    <h3 class="sub">Games with fixes of their own</h3>
-    <dl>
-      {fixes.map((fix) => <div><dt>{fix.name}</dt><dd>{fix.text}</dd></div>)}
-    </dl>
+  <section class="games" aria-label="Games">
+    <ul>
+      {games.map((game) => (
+        <li><Image src={game.image} alt={`${game.name}, drawn by ultra-z64`} /><span>{game.name}</span></li>
+      ))}
+    </ul>
     <p>
-      Compatibility is still growing. <a href={docs("titles")}>See the status and settings of each title</a>, or
+      Compatibility is still growing. <a href={docs("titles")}>Check a game</a> or
       <a href={`${repo}/issues`}>report how yours runs</a>.
     </p>
   </section>
 
-  <Bench />
-
-  <section class="band features" id="features">
-    <h2>What it emulates</h2>
-    <div class="grid">
-      {features.map((feature) => <div><h3>{feature.title}</h3><p>{feature.text}</p></div>)}
+  <section class="band facts">
+    <div id="speed">
+      <h2>{ratio} times full speed</h2>
+      <p class="lead">On one laptop core, with no JIT and no GPU. The game's own graphics code runs on an emulated RSP.</p>
+      <ul>
+        {bars.map((bar) => (
+          <li>
+            <span>{bar.name}</span><b>{bar.fps} fps</b>
+            <i style={`width:${(bar.fps / top) * 100}%;background:${bar.color}`}></i>
+          </li>
+        ))}
+      </ul>
+      <p class="note">
+        First minute of Super Mario 64, without a display, on an {bench.cpu}, {day}. WebAssembly ran in Node.js, and a
+        browser has less to spare. <a href={docs("performance")}>How it was measured</a>
+      </p>
     </div>
-  </section>
 
-  <section class="band dark start">
-    <div>
-      <Image src={icon} alt="" width={132} />
+    <div id="install">
       <h2>Run it from source</h2>
-      <p class="lead">You need Zig 0.16 or 0.17, and a cartridge image of your own.</p>
-      <p class="actions"><a class="button" href={docs()}>Read the docs</a></p>
-    </div>
-    <pre tabindex="0"><code>{`git clone https://github.com/dbrrt/ultra-z64
+      <p class="lead">You need <a href="https://ziglang.org/download/">Zig 0.16 or 0.17</a>.</p>
+      <pre tabindex="0"><code>{`git clone ${repo}
 cd ultra-z64
-
-# Open the window, then choose File > Open ROM
-zig build -Doptimize=ReleaseFast run -- window
-
-# Or start a cartridge directly
-zig build -Doptimize=ReleaseFast run -- run game.z64 --window`}</code></pre>
+zig build -Doptimize=ReleaseFast run -- window`}</code></pre>
+      <h3>Or build on it</h3>
+      <p>The emulator is a Zig module with no dependencies. <a href={docs("library")}>Library guide</a></p>
+      <pre tabindex="0"><code>{`zig fetch --save git+${repo}.git`}</code></pre>
+    </div>
   </section>
 </Base>
 
 <style>
   .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
-  .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: clamp(28px, 5vw, 72px); align-items: center; padding-top: clamp(20px, 3vw, 44px); background: linear-gradient(var(--sun), #ff8f3a); }
-  .set { padding: clamp(14px, 2.4vw, 28px) clamp(14px, 2.4vw, 28px) 0; border-radius: 34px 34px 52px 52px; background: linear-gradient(#4a4b53, #2d2e34); box-shadow: inset 0 3px 0 #6a6b74, 0 22px 0 -8px rgb(150 62 10 / 45%); }
-  .set img { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 16px; background: #000; image-rendering: pixelated; }
-  .ports { display: flex; justify-content: center; gap: clamp(18px, 4vw, 40px); padding: 18px 0 22px; }
-  .ports i { width: 26px; height: 26px; border: 6px solid; border-radius: 50%; background: #17181b; }
-  .ports i:nth-child(1) { color: #e8403a; } .ports i:nth-child(2) { color: #3f7fe8; }
-  .ports i:nth-child(3) { color: #38ab5b; } .ports i:nth-child(4) { color: #ffc62e; }
+  .hint { margin-top: 18px; max-width: 44ch; }
+  ul { margin: 0; padding: 0; list-style: none; }
 
-  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(18px, 3vw, 36px); margin-top: 32px; }
-  figure { margin: 0; }
-  figure img { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 16px; background: #000; image-rendering: pixelated; }
-  figcaption { margin-top: 14px; }
-  figcaption p, dd { color: #cfcac0; }
-  .sub { margin-top: 44px; color: var(--sun); }
-  dl { margin: 12px 0 28px; }
-  dl div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 4px 28px; padding: 14px 0; border-bottom: 1px solid #4a4b53; }
-  dt { font-weight: 650; } dd { margin: 0; }
+  .games { background: var(--ink); color: #fff; }
+  .games ul { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .games img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
+  .games span { display: block; padding: 12px 8px 0 16px; font-weight: 600; line-height: 1.3; }
+  .games p { max-width: none; padding: 20px 16px 26px; }
+  .games :focus-visible { outline-color: var(--sun); }
 
-  .features { background: #ffe1a1; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 32px 40px; margin-top: 34px; }
-  .grid p { margin-top: 8px; }
+  .facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 56px clamp(32px, 6vw, 88px); }
+  .facts ul { display: grid; gap: 18px; margin-top: 28px; }
+  .facts li { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 6px 16px; font-weight: 600; }
+  .facts b { font: 600 1.6rem/1 var(--title); }
+  .facts i { grid-column: 1 / -1; height: 20px; border-radius: 0 4px 4px 0; }
+  .note { margin-top: 24px; font-size: 0.95rem; }
+  pre { margin-top: 20px; white-space: pre-wrap; }
+  h3 { margin: 32px 0 8px; }
 
-  .start { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: clamp(28px, 5vw, 64px); align-items: center; }
-  .start img { display: block; margin-bottom: 22px; border-radius: 23%; }
-
-  @media (max-width: 820px) { .hero, .start { grid-template-columns: minmax(0, 1fr); } }
-  @media (max-width: 560px) { .shots, dl div { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 820px) {
+    .facts { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 600px) {
+    .games ul { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 16px; }
+    .games li:first-child { grid-column: 1 / -1; }
+  }
 </style>

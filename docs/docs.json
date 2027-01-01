@@ -11,8 +11,7 @@
   "seo": { "metatags": { "canonical": "https://dbrrt.github.io/ultra-z64/docs" } },
   "navbar": {
     "links": [
-      { "label": "Home", "href": "https://dbrrt.github.io/ultra-z64/" },
-      { "label": "Play", "href": "https://dbrrt.github.io/ultra-z64/play/" },
+      { "label": "Play", "href": "https://dbrrt.github.io/ultra-z64/" },
       { "type": "github", "href": "https://github.com/dbrrt/ultra-z64" }
     ]
   },

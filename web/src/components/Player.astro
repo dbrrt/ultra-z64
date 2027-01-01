@@ -1,0 +1,99 @@
+---
+import { Image } from "astro:assets";
+import sm64 from "../../../assets/sm64.png";
+import { docs } from "../links";
+
+// The slot is the introduction. It makes room for the screen once a game runs.
+const auto = ["auto", "auto"];
+const settings = [
+  { id: "cic", name: "Boot chip (CIC)", options: [auto, ["0", "homebrew"], ...["6101", "6102", "6103", "6105", "6106", "7102"].map((chip) => [chip, chip])] },
+  { id: "memory", name: "Memory", options: [auto, ["4", "4 MiB"], ["8", "8 MiB"]] },
+  { id: "video", name: "Video", options: [auto, ["0", "NTSC"], ["1", "PAL"], ["2", "MPAL"]] },
+  { id: "save-kind", name: "Save type", options: [auto, ["255", "none"], ["1", "EEPROM, 4 Kbit"], ["4", "EEPROM, 16 Kbit"], ["2", "SRAM"], ["3", "Flash"]] },
+];
+const keys = [
+  ["WASD", "Stick"], ["Arrows", "D-pad"], ["X", "A"], ["C", "B"], ["Z", "Z"],
+  ["Enter", "Start"], ["Q", "L"], ["E", "R"], ["I J K L", "C buttons"],
+];
+---
+
+<section class="band" id="player">
+  <div class="intro"><slot /></div>
+
+  <div class="set">
+    <div class="screen">
+      <canvas id="screen" width="640" height="480" tabindex="-1" aria-label="Game screen"></canvas>
+      <Image class="poster" src={sm64} alt="Super Mario 64's title screen, drawn by ultra-z64" loading="eager" />
+    </div>
+    <div class="front">
+      <p id="status" role="status">Drop a cartridge file here</p>
+      <span class="ports" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <div class="tools">
+        <button id="save-down" type="button" hidden>Download save</button>
+        <button id="full" type="button">Full screen</button>
+        <button type="button" data-open>Open another</button>
+      </div>
+    </div>
+  </div>
+
+  <ul class="keys" aria-label="Keys">
+    {keys.map(([key, does]) => <li><kbd>{key}</kbd> {does}</li>)}
+  </ul>
+
+  <details>
+    <summary>Save file and settings</summary>
+    <p>
+      Settings come from the cartridge. To change one, or to continue from a save, set it here and then open the
+      cartridge. <a href={docs("titles")}>Settings by title</a>
+    </p>
+    <div class="fields">
+      <label for="save-file">Save file <input id="save-file" type="file" /></label>
+      {settings.map(({ id, name, options }) => (
+        <label for={id}>{name}
+          <select id={id}>{options.map(([value, text]) => <option value={value}>{text}</option>)}</select>
+        </label>
+      ))}
+    </div>
+  </details>
+  <input id="rom" type="file" accept=".z64,.n64,.v64,.rom" aria-label="Cartridge file" hidden />
+</section>
+
+<script>
+  import { start } from "../scripts/play.ts";
+  start();
+</script>
+
+<style>
+  #player { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 20px clamp(28px, 5vw, 72px); align-items: center; padding-top: 20px; padding-bottom: clamp(28px, 4vw, 48px); background: var(--sun); }
+  .set { padding: clamp(12px, 2vw, 24px) clamp(12px, 2vw, 24px) 0; border-radius: 32px 32px 48px 48px; background: linear-gradient(#4a4b53, #2d2e34); box-shadow: inset 0 3px 0 #6a6b74, 0 14px 0 -2px #d98a0c; color: #fff; }
+  #player.over .set { outline: 5px solid var(--red); outline-offset: 5px; }
+  .screen { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 14px; background: #000; }
+  canvas, .poster { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+  canvas { image-rendering: pixelated; object-fit: contain; outline: none; }
+  .front { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 20px; min-height: 68px; padding: 10px 12px; }
+  #status { font-weight: 600; overflow-wrap: anywhere; }
+  .ports { display: flex; gap: 16px; }
+  .ports i { width: 24px; height: 24px; border: 6px solid; border-radius: 50%; background: #17181b; }
+  .ports i:nth-child(1) { color: #e8403a; } .ports i:nth-child(2) { color: #3f7fe8; }
+  .ports i:nth-child(3) { color: #38ab5b; } .ports i:nth-child(4) { color: #ffc62e; }
+  .tools, .keys { display: none; }
+  .tools button { min-height: 44px; padding: 0 12px; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 0.2em; cursor: pointer; }
+  .tools :focus-visible { outline-color: var(--sun); }
+
+  details { grid-column: 1 / -1; }
+  summary { width: fit-content; padding-block: 9px; font-weight: 600; cursor: pointer; }
+  .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 16px; margin-top: 16px; }
+  label { display: grid; gap: 5px; align-content: start; font-weight: 600; font-size: 0.95rem; }
+  select, label input { width: 100%; min-height: 48px; padding: 9px 12px; border: 2px solid var(--ink); border-radius: 12px; background: var(--paper); color: var(--ink); font: 16px "Figtree Variable", system-ui, sans-serif; }
+
+  /* A running game takes the width of the page, as far as the window's height allows. */
+  #player.playing { grid-template-columns: minmax(0, 1fr); }
+  .playing .intro, .playing .poster, .playing .ports { display: none; }
+  .playing .set { width: 100%; max-width: max(300px, calc((100dvh - 210px) * 4 / 3)); margin-inline: auto; }
+  .playing .tools { display: flex; flex-wrap: wrap; }
+  .playing .keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 20px; margin: 14px 0 0; padding: 0; list-style: none; }
+  kbd { padding: 2px 8px; border-radius: 6px; background: var(--ink); color: #fff; font: 14px var(--mono); }
+
+  @media (max-width: 820px) { #player { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 480px) { .ports { display: none; } }
+</style>
