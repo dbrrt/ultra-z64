@@ -118,7 +118,7 @@ pub fn watch(
                     allocator.free(pixels);
                     pixels = try allocator.alloc(Rgba, count);
                 }
-                _ = machine.vi.present(machine.rdram, pixels) catch {
+                _ = machine.vi.presentSmooth(machine.rdram, machine.rdp.coverage, pixels) catch {
                     width = 0;
                     height = 0;
                     continue;

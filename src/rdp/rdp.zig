@@ -8,6 +8,7 @@
 //! Intensity-alpha and one 32-bit texel paint. YUV writes nothing. Fog, blend, key, and convert are stored.
 
 const std = @import("std");
+const coverage_mod = @import("../video/coverage.zig");
 const mi_mod = @import("../bus/mi.zig");
 const machine_mod = @import("../machine/machine.zig");
 const vi_mod = @import("../video/vi.zig");
@@ -117,8 +118,12 @@ pub const Rdp = struct {
     tex_width: u32 = 1,
     tex_addr: u32 = 0,
     tmem: [4096]u8 = @splat(0),
+    /// One entry per 16-bit word of memory, see `coverage.zig`. Empty until a triangle asks for smooth edges.
+    coverage: []u8 = &.{},
 
     pub fn deinit(self: *Rdp) void {
+        self.allocator.free(self.coverage);
+        self.coverage = &.{};
         self.commands.deinit(self.allocator);
         self.words.deinit(self.allocator);
         self.commands = .empty;
@@ -643,6 +648,7 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
     const filtered = filt >= 2 or two;
     const over = blends(self.modes);
     const drops_clear = rejectsClear(self.modes, 0, textured and tile.format != 4);
+    const smooth: ?Smooth = if (self.modes & Smooth.enable != 0 and coveragePlane(self, rdram.len)) Smooth.of(self.modes, over, drops_clear) else null;
     const shade_dx: Four = .{ drdx, dgdx, dbdx, dadx };
     // s, t, w, and depth.
     const place_dx: Four = .{ dsdx, dtdx, dwdx, dzdx };
@@ -704,6 +710,9 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
             // Where the edges sit on the subpixels that reach furthest left and furthest right.
             var left_reach: Reach = .{};
             var right_reach: Reach = .{};
+            var rows = coverage_mod.Rows{};
+            var reaches: [4]Reach = undefined;
+            var reach_count: usize = 0;
             var k = k0;
             while (k <= k1) : (k += 1) {
                 const major = atSub(walk_xh, dxh, k);
@@ -711,7 +720,11 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
                 const lo = if (xh_left) major else minor;
                 const hi = if (xh_left) minor else major;
                 if (lo > hi) continue;
+                rows.left[@intCast(k)] = lo;
+                rows.right[@intCast(k)] = hi;
                 const reach = Reach{ .left = lo, .right = hi, .major = major, .k = k };
+                reaches[reach_count] = reach;
+                reach_count += 1;
                 if (lo < left_far) {
                     left_far = lo;
                     left_reach = reach;
@@ -751,33 +764,55 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
                     nudge(w_edge, dwde, y_shift),
                     nudge(z_edge, dzde, y_shift),
                 };
-                // Pixels outside the inner span repeat its end. `measured` says the values come from the edge and not from a step.
-                var measured = false;
+                const solid = rows.solid();
+                // The values of the previous pixel, when it was inside the inner span.
                 var prev_xs: i32 = std.math.minInt(i32);
                 var place: Four = @splat(0);
                 var tint: Four = @splat(0);
                 while (x < x_end) : (x += 1) {
-                    const xs: i32 = if (inner_hi >= inner_lo) std.math.clamp(x, inner_lo, inner_hi) else x;
-                    if (xs == prev_xs +% 1) {
-                        place +%= place_dx;
-                        tint +%= shade_dx;
-                        measured = false;
-                    } else if (xs != prev_xs or !measured) {
-                        place = alongFour(place_base, place_dx, xs, major_w);
-                        if (shaded) tint = alongFour(shade_base, shade_dx, xs, major_w);
-                        measured = true;
+                    var eighths: u32 = 8;
+                    if (smooth != null and (x < solid.first or x >= solid.end)) {
+                        eighths = rows.eighths(x);
+                        if (eighths == 0) continue;
                     }
-                    prev_xs = xs;
-                    // A pixel on the edge can start outside the span. On a steep sliver that small step puts the depth in front of everything, so take it at the closest point inside, on the subpixel that reaches it.
-                    const depth = depthBits(if (xs >= depth_lo and xs <= depth_hi)
-                        place[3]
-                    else
-                        (if (xs < depth_lo) left_reach else right_reach).depth(z_edge, dzdx, dzde, xs));
+                    var z: i64 = undefined;
+                    if (x < inner_lo or x > inner_hi) {
+                        // The first subpixel row does not reach this pixel, so take the values on the row that comes closest.
+                        // Repeating the end of the first row smears one texel along a nearly flat edge.
+                        const reach = Reach.nearest(reaches[0..reach_count], x);
+                        place = reach.values(.{ s_edge, t_edge, w_edge, z_edge }, place_dx, .{ dsde, dtde, dwde, dzde }, x);
+                        if (shaded) tint = reach.values(.{ r_edge, g_edge, b_edge, a_edge }, shade_dx, .{ drde, dgde, dbde, dade }, x);
+                        prev_xs = std.math.minInt(i32);
+                        z = place[3];
+                    } else {
+                        if (x == prev_xs +% 1) {
+                            place +%= place_dx;
+                            tint +%= shade_dx;
+                        } else {
+                            place = alongFour(place_base, place_dx, x, major_w);
+                            if (shaded) tint = alongFour(shade_base, shade_dx, x, major_w);
+                        }
+                        prev_xs = x;
+                        // A pixel on the edge can start outside the span. On a steep sliver that small step puts the depth in front of everything, so take it at the closest point inside, on the subpixel that reaches it.
+                        z = if (x >= depth_lo and x <= depth_hi)
+                            place[3]
+                        else
+                            (if (x < depth_lo) left_reach else right_reach).depth(z_edge, dzdx, dzde, x);
+                    }
+                    const depth = depthBits(z);
                     const z_at_pixel = z_row + @as(u64, @intCast(x)) * 2;
                     const z_inside = z_at_pixel + 2 <= rdram.len;
+                    var in_front = true;
+                    // Near enough to the stored surface to be its neighbor across a shared edge.
+                    var touches = true;
                     if (compare_z and z_inside) {
                         const old = std.mem.readInt(u16, rdram[@intCast(z_at_pixel)..][0..2], .big);
-                        if (!depthPasses(zmode, depth, old, band)) continue;
+                        in_front = depthPasses(zmode, depth, old, band);
+                        touches = depth +| band >= old;
+                        if (!in_front) {
+                            const may_join = if (smooth) |edges| zmode < 2 and (eighths < 8 or edges.from_alpha) else false;
+                            if (!may_join or depth > old +| band) continue;
+                        }
                     }
                     const w_pix = place[2];
                     if (persp and textured and w_pix <= 0) continue;
@@ -805,7 +840,13 @@ fn paintGame(self: *Rdp, op: u6, words: []const u64, rdram: []u8) void {
                     else if (textured) (if (shaded) wideOf(modulate(narrowOf(combiner.sources[1]), narrowOf(combiner.sources[4]))) else combiner.sources[1]) else combiner.sources[4];
                     // Bit 0 is the alpha compare. Bit 12 is coverage-from-alpha: a clear texel is not painted, so a sprite keeps the picture behind it.
                     if (drops_clear and color[3] == 0) continue;
-                    writeColor(color, over, rdram[@intCast(row_at + @as(u64, @intCast(x)) * 2)..][0..2]);
+                    const at: usize = @intCast(row_at + @as(u64, @intCast(x)) * 2);
+                    if (smooth) |edges| {
+                        if (!edges.write(color, eighths, in_front, touches, rdram[at..][0..2], &self.coverage[at / 2])) continue;
+                    } else {
+                        writeColor(color, over, rdram[at..][0..2]);
+                        if (self.coverage.len != 0) self.coverage[at / 2] = coverage_mod.whole;
+                    }
                     if (write_z and z_inside) std.mem.writeInt(u16, rdram[@intCast(z_at_pixel)..][0..2], depth, .big);
                 }
             }
@@ -877,6 +918,75 @@ inline fn writeColor(src: Color, over: bool, pixel: *[2]u8) void {
     if (alpha != 0) stored |= 1;
     std.mem.writeInt(u16, pixel, @intCast(stored), .big);
 }
+
+/// The coverage plane follows the size of memory. False when there is no room for it, and edges then stay hard.
+fn coveragePlane(self: *Rdp, memory: usize) bool {
+    if (self.coverage.len == memory / 2) return true;
+    const plane = self.allocator.alloc(u8, memory / 2) catch return false;
+    @memset(plane, coverage_mod.whole);
+    self.allocator.free(self.coverage);
+    self.coverage = plane;
+    return true;
+}
+
+/// Antialiased writes. A surface joins the one already in the pixel while the two do not fill it, and replaces it otherwise.
+/// An outline pixel keeps its full color and its coverage; the video interface mixes it with what surrounds it.
+const Smooth = struct {
+    /// Mode bit 3.
+    const enable: u64 = 1 << 3;
+
+    over: bool,
+    /// Bit 6. Without it the stored pixel counts as whole.
+    reads: bool,
+    /// Bit 7. A translucent surface colors a pixel only once it is full, so a shared edge is not blended twice.
+    color_when_full: bool,
+    /// Bit 12. The texel alpha scales the coverage.
+    from_alpha: bool,
+    store: enum(u2) { clamp, wrap, full, save },
+
+    fn of(modes: u64, over: bool, has_alpha: bool) Smooth {
+        return .{
+            .over = over,
+            .reads = modes & (1 << 6) != 0,
+            .color_when_full = modes & (1 << 7) != 0,
+            .from_alpha = has_alpha and modes & (1 << 12) != 0,
+            .store = @enumFromInt(@as(u2, @truncate(modes >> 8))),
+        };
+    }
+
+    /// False when the pixel stays as it was.
+    inline fn write(self: *const Smooth, src: Color, covered_eighths: u32, in_front: bool, touches: bool, pixel: *[2]u8, entry: *u8) bool {
+        var eighths = covered_eighths;
+        if (self.from_alpha) {
+            eighths = (eighths * @as(u32, @intCast(src[3])) + 128) / 255;
+            if (eighths == 0) return false;
+        }
+        const old = std.mem.readInt(u16, pixel, .big);
+        const stored = if (self.reads) coverage_mod.of(entry.*, old) else 8;
+        const sum = eighths + stored;
+        const fills = sum > 8;
+        // Two surfaces that overlap compete for the pixel, and only the nearer one wins.
+        if (fills and !in_front) return false;
+        const joins = self.over or (!fills and touches);
+        if (self.over) {
+            if (fills or !self.color_when_full) writeColor(src, true, pixel);
+        } else if (joins) {
+            const mine: Color = @splat(@intCast(eighths));
+            const theirs: Color = @splat(@intCast(stored));
+            var mixed = @divTrunc(src * mine + spread16(old) * theirs, mine + theirs);
+            mixed[3] = src[3];
+            writeColor(mixed, false, pixel);
+        } else writeColor(src, false, pixel);
+        const now = switch (self.store) {
+            .clamp => if (joins) sum else eighths,
+            .wrap => (sum - 1 & 7) + 1,
+            .full => 8,
+            .save => stored,
+        };
+        entry.* = coverage_mod.pack(std.mem.readInt(u16, pixel, .big), now);
+        return true;
+    }
+};
 
 const native_little = @import("builtin").cpu.arch.endian() == .little;
 
@@ -1193,6 +1303,29 @@ const Reach = struct {
     fn depth(self: Reach, edge_z: i64, dzdx: i64, dzde: i64, x: i32) i64 {
         const at = @min(@max(@as(i64, x) << 16, self.left), self.right);
         return along(nudge(edge_z, dzde, self.k), dzdx, 0, self.major - at);
+    }
+
+    /// Four attributes at pixel x, held between the two edges like `depth`.
+    fn values(self: Reach, edge_v: Four, dedx: Four, dede: Four, x: i32) Four {
+        const at = @min(@max(@as(i64, x) << 16, self.left), self.right);
+        var base: Four = undefined;
+        inline for (0..4) |i| base[i] = nudge(edge_v[i], dede[i], self.k);
+        return alongFour(base, dedx, 0, self.major - at);
+    }
+
+    /// The row whose span holds pixel x, or the closest one.
+    fn nearest(rows: []const Reach, x: i32) Reach {
+        const at = @as(i64, x) << 16;
+        var best = rows[0];
+        var best_gap: i64 = std.math.maxInt(i64);
+        for (rows) |row| {
+            const gap = @max(row.left - at, at - row.right, 0);
+            if (gap < best_gap) {
+                best_gap = gap;
+                best = row;
+            }
+        }
+        return best;
     }
 };
 
@@ -1747,6 +1880,8 @@ fn fill(self: *Rdp, word: u64, rdram: []u8) Error!void {
         const row = rdram[dest(self, left, y, bpp, rdram.len).?..][0..nbytes];
         const pairs = std.mem.bytesAsSlice([4]u8, row[0 .. nbytes & ~@as(usize, 3)]);
         @memset(pairs, @bitCast(stored));
+        // The same color can already be there with a partial coverage, and the check would miss the fill.
+        if (bpp == 2 and self.coverage.len != 0) @memset(self.coverage[(@intFromPtr(row.ptr) - @intFromPtr(rdram.ptr)) / 2 ..][0 .. nbytes / 2], coverage_mod.whole);
         if (nbytes & 2 != 0) row[nbytes - 2 ..][0..2].* = @as([4]u8, @bitCast(stored))[0..2].*;
     }
 }
@@ -4365,6 +4500,38 @@ test "a sloping edge covers the pixels it crosses on that row" {
     try expectPixel(row[5], 0, 0, 0, 0);
 }
 
+test "a nearly flat edge keeps the color ramp past the first subpixel row" {
+    var m = try fresh();
+    defer m.deinit();
+    try runList(&m, 0, &.{
+        0x2F00000000000000,
+        0x2D0000000001C020,
+        0x3F10000700001000,
+        // Left edge fixed at 0. Right edge is at 2, 4, 6, and 8 on the four subpixel rows.
+        0x0D80000400040000,
+        0,
+        0,
+        0x0002000000080000,
+        // Red gains 32 a pixel.
+        0x00000000000000FF,
+        0x0020000000000000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    });
+    var row: [8]vi_mod.Rgba = undefined;
+    try show(&m, 0x1000, 8, 1, false, &row);
+    for (row, 0..) |pixel, x| {
+        const red: u5 = @intCast(x * 4);
+        try expectPixel(pixel, expand5(red), 0, 0, 255);
+    }
+}
+
 test "a fractional top measures its edges from the top of the row" {
     var m = try fresh();
     defer m.deinit();
@@ -4748,4 +4915,38 @@ test "a block load with a line step skips to the next line" {
     // dxt 0x800 steps one line per word, so the second word is an odd row and lands swapped.
     try std.testing.expectEqualSlices(u8, m.rdram[0x80C..0x810], m.rdp.tmem[16..20]);
     try std.testing.expectEqualSlices(u8, m.rdram[0x808..0x80C], m.rdp.tmem[20..24]);
+}
+
+test "smooth surfaces join until the pixel is full and then the nearer one wins" {
+    const opaque_modes = Smooth.enable | 1 << 6;
+    const red: Color = .{ 255, 0, 0, 255 };
+    const blue: Color = .{ 0, 0, 255, 255 };
+    const edges = Smooth.of(opaque_modes, false, false);
+    var pixel = [2]u8{ 0xFF, 0xFF };
+    var entry: u8 = coverage_mod.whole;
+    // An outline over a whole pixel keeps its full color and records its coverage.
+    try std.testing.expect(edges.write(red, 4, true, true, &pixel, &entry));
+    try std.testing.expectEqual(@as(u16, 0xF801), std.mem.readInt(u16, &pixel, .big));
+    try std.testing.expectEqual(@as(u32, 4), coverage_mod.of(entry, 0xF801));
+    // The neighbor across the shared edge fills the other half, even a little behind.
+    try std.testing.expect(edges.write(blue, 4, false, true, &pixel, &entry));
+    try std.testing.expectEqual(@as(u16, 15 << 11 | 15 << 1 | 1), std.mem.readInt(u16, &pixel, .big));
+    try std.testing.expectEqual(coverage_mod.whole, entry);
+    // The pixel is full, so a hidden sliver changes nothing.
+    try std.testing.expect(!edges.write(red, 1, false, true, &pixel, &entry));
+    try std.testing.expectEqual(@as(u16, 15 << 11 | 15 << 1 | 1), std.mem.readInt(u16, &pixel, .big));
+}
+
+test "a translucent seam is blended once" {
+    // Wrapped coverage, and color only when the pixel fills.
+    const edges = Smooth.of(Smooth.enable | 1 << 6 | 1 << 7 | 1 << 8, true, false);
+    const half_red: Color = .{ 255, 0, 0, 128 };
+    var pixel = [2]u8{ 0x00, 0x01 };
+    var entry: u8 = coverage_mod.whole;
+    try std.testing.expect(edges.write(half_red, 5, true, true, &pixel, &entry));
+    const once = std.mem.readInt(u16, &pixel, .big);
+    try std.testing.expectEqual(@as(u16, 16 << 11 | 1), once);
+    try std.testing.expect(edges.write(half_red, 3, true, true, &pixel, &entry));
+    try std.testing.expectEqual(once, std.mem.readInt(u16, &pixel, .big));
+    try std.testing.expectEqual(coverage_mod.whole, entry);
 }

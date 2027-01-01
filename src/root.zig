@@ -15,6 +15,7 @@ pub const pi = @import("bus/pi.zig");
 pub const si = @import("bus/si.zig");
 pub const mempak = @import("bus/mempak.zig");
 pub const vi = @import("video/vi.zig");
+pub const coverage = @import("video/coverage.zig");
 pub const mi = @import("bus/mi.zig");
 pub const run = @import("machine/run.zig");
 pub const tlb = @import("cpu/tlb.zig");
@@ -49,6 +50,7 @@ test {
     _ = si;
     _ = mempak;
     _ = vi;
+    _ = coverage;
     _ = mi;
     _ = run;
     _ = tlb;
